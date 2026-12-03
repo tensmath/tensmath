@@ -1,0 +1,40 @@
+[package]
+name = "tensmath"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "CPU arithmetic for language models, full-precision or quantised: float and GGUF block formats decoded, dot and matrix products in a defined order, llama.cpp's packed 8-bit products and a model's other operations, with AVX2 and NEON code that gives the scalar definition's bits."
+license = "MIT OR Apache-2.0"
+authors = ["Nick Reynolds (goldnode)"]
+repository = "https://github.com/tensmath/tensmath"
+readme = "README.md"
+# What a user of the published crate has no use for.
+exclude = [".gitea/", ".github/"]
+keywords = ["gguf", "quantization", "simd", "llm", "inference"]
+categories = ["mathematics", "science", "algorithms"]
+
+[dependencies]
+# IEEE half precision (f16) and bfloat16 conversions. Its f32 -> f16/bf16 conversion rounds to nearest, ties to
+# even, as `dtype`'s narrowing conversions are defined.
+half = "2"
+# The error function, for the exact GELU (ops::gelu_erf): FreeBSD's, in plain Rust, the same bits on every CPU.
+libm = "0.2"
+
+# sysctl, to ask macOS which of its cores are the faster ones (the thread pool's default count).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# tests/dequant_oracle.rs: the fixture of blocks and gguf-py's results, and the SHA-256 of what is decoded here.
+serde_json = "1"
+sha2 = "0.10"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"

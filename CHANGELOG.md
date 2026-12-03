@@ -1,0 +1,16 @@
+# Changes
+
+## 0.1.0
+
+The first release.
+
+- Decoding of every GGUF block format (31, from Q4_0 to IQ1_M, MXFP4 and NVFP4) and every plain format a model
+  file holds, to float32, to exactly the values ggml and ml_dtypes give.
+- Encoding to F16, BF16, FP8 (E4M3) and 21 block formats, byte for byte what llama-quantize writes without an
+  importance matrix.
+- Dot and matrix products in a defined order, exact or with llama.cpp's packed 8-bit activations, the same bits on
+  every CPU and thread count; AVX2 and NEON code.
+- A model's other operations (normalisation, softmax, the activations, rotary positions, `exp`, `tanh`, `sin`,
+  `cos`, `ln`, powers) and a thread pool for many short jobs.
+
+Not yet: encoders for IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M (they need an importance matrix); AVX-512 and SVE code.
