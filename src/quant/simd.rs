@@ -193,6 +193,20 @@ pub(crate) fn to_f32(dtype: DTypeId, bytes: &[u8], out: &mut Vec<f32>) -> bool {
     true
 }
 
+/// [`to_f32`] into `out`, which must have room for exactly the values `bytes` holds: returns false, with `out`
+/// untouched, when `dtype` has no fast path here or the counts differ.
+pub(crate) fn to_f32_into(dtype: DTypeId, bytes: &[u8], out: &mut [f32]) -> bool {
+    if value_count(dtype, bytes.len()) != Some(out.len()) {
+        return false;
+    }
+    // SAFETY: `MaybeUninit<f32>` has the layout of `f32`, and initialised values may be viewed as possibly
+    // uninitialised as long as only initialised values are written through the view, which is all a `ConvertFn`
+    // does (it writes every element of the slice it is given). The view covers exactly `out`.
+    let room = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<f32>>(), out.len()) };
+    implementation()(dtype, bytes, room);
+    true
+}
+
 /// Converts half-precision values, as the KV cache holds them, to f32: `out[i] = src[i]`, exactly.
 /// The shorter of the two slices decides how many.
 pub fn halves_to_f32(src: &[half::f16], out: &mut [f32]) {

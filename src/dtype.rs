@@ -351,6 +351,38 @@ impl DTypeId {
     }
 }
 
+/// Converts canonical tensor bytes of `dtype` to f32 values into `out`: [`to_f32`]'s values, the same bits, written
+/// into a slice the caller has (part of a larger array, say, so that threads can each decode a part of one tensor,
+/// or a buffer used again for tensor after tensor) rather than appended to a vector.
+///
+/// `out` must hold exactly the values in `bytes` ([`DTypeId::values_in`]). The formats with a fast path decode
+/// straight into it; the others are decoded as [`to_f32`] decodes them and copied.
+///
+/// # Errors
+///
+/// As [`to_f32`]'s, and [`Error::Unsupported`] when `out` is not exactly the values in `bytes`.
+pub fn to_f32_into(dtype: DTypeId, bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    if quant::simd::to_f32_into(dtype, bytes, out) {
+        return Ok(());
+    }
+    let count = dtype.values_in(bytes.len());
+    if count.is_some_and(|c| c != out.len()) {
+        return Err(Error::Unsupported {
+            detail: format!(
+                "{} bytes of {} are {} values, not {}",
+                bytes.len(),
+                dtype.name(),
+                count.unwrap_or(0),
+                out.len()
+            ),
+        });
+    }
+    let mut values = Vec::with_capacity(out.len());
+    to_f32(dtype, bytes, &mut values)?;
+    out.copy_from_slice(&values);
+    Ok(())
+}
+
 /// Converts canonical tensor bytes of `dtype` to f32 values, appending them to `out`.
 ///
 /// `bytes` must hold whole elements (or whole blocks, for block types), little-endian, as the
@@ -531,6 +563,40 @@ mod tests {
         assert_eq!(DTypeId::GgmlQ4K.bytes_for(512), Some(288));
         // Five 4-bit values take three bytes, which hold six.
         assert_eq!((DTypeId::Int4.bytes_for(5), DTypeId::Int4.values_in(3)), (Some(3), Some(6)));
+    }
+
+    /// [`to_f32_into`] gives [`to_f32`]'s bits in every format, the fast paths' and the others', and refuses a slice
+    /// of the wrong length without touching it.
+    #[test]
+    fn decoding_into_a_slice_gives_the_vectors_bits() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8
+                })
+                .collect()
+        };
+        for id in DTypeId::ALL {
+            if id.info().kind == DTypeKind::Complex {
+                continue;
+            }
+            // Three blocks, or 40 elements: random bytes, scales of every kind (NaN and infinity included).
+            let values = id.info().block.map_or(40, |b| 3 * b.elements as usize);
+            let bytes = noise(id.bytes_for(values).unwrap());
+            let mut want = Vec::new();
+            to_f32(id, &bytes, &mut want).unwrap();
+            let mut got = vec![7.0f32; want.len()];
+            to_f32_into(id, &bytes, &mut got).unwrap_or_else(|e| panic!("{}: {e}", id.name()));
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{}", id.name());
+            let mut short = vec![7.0f32; want.len() - 1];
+            assert!(to_f32_into(id, &bytes, &mut short).is_err(), "{}", id.name());
+            assert!(short.iter().all(|&v| v == 7.0), "{}: a refused slice is left as it was", id.name());
+        }
     }
 
     #[test]

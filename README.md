@@ -76,7 +76,7 @@ assert!((fast[0] - exact[0]).abs() < 0.5);
 
 | module | what |
 |---|---|
-| `dtype` | the list of number formats (`DTypeId`) with their sizes and their names in GGUF and safetensors files; any stored format as f32, and f32 as the formats that can be written |
+| `dtype` | the list of number formats (`DTypeId`) with their sizes and their names in GGUF and safetensors files; any stored format as f32 (`to_f32` onto a vector, `to_f32_into` into a slice), and f32 as the formats that can be written |
 | `quant` | the block formats decoded by their definitions, block by block (`dtype::to_f32` and `linear` use the AVX2 and NEON decoders behind them), and written (`quant::encode`) |
 | `dot` | the dot product, its three-row form and attention's weighted sum, each in one fixed order |
 | `packing`, `packed` | the fast products: activations packed to 8-bit blocks as llama.cpp packs them, and integer products with them |

@@ -1,5 +1,12 @@
 # Changes
 
+## 0.1.1
+
+- `dtype::to_f32_into`: decoding into a slice the caller has, with `to_f32`'s values and speed, so that threads
+  can each decode a part of one array, or a buffer can be used again tensor after tensor.
+- The crate's homepage, https://tensmath.org, and its keywords (gguf, quantization, llm, tensor, inference).
+- A GitHub Release for each version, made from this file.
+
 ## 0.1.0
 
 The first release.
