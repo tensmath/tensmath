@@ -31,6 +31,7 @@ pub(super) fn covers(dtype: DTypeId) -> bool {
             | DTypeId::GgmlQ6K
             | DTypeId::GgmlIq4Nl
             | DTypeId::GgmlMxfp4
+            | DTypeId::GgmlNvfp4
     )
 }
 
@@ -141,6 +142,27 @@ macro_rules! define_products {
                         *y_out = y;
                     }
                 }
+                DTypeId::GgmlNvfp4 => {
+                    use crate::generated::ggml_tables::KVALUES_FP4;
+                    let scales = crate::quant::small::ue4m3_half_table();
+                    for (row, y_out) in bytes.chunks_exact(row_bytes).zip(out) {
+                        let mut y = 0.0f32;
+                        for (b, blk) in row.chunks_exact(unit).enumerate() {
+                            for s in 0..4 {
+                                // Sub-block s: its eight bytes' low nibbles are values 0..8, the high ones 8..16.
+                                let eight: &[u8; 8] = blk[4 + 8 * s..12 + 8 * s].try_into().expect("8 bytes");
+                                // SAFETY: `eight` is 8 readable bytes; the load needs no alignment.
+                                let x = unsafe { vld1_u8(eight.as_ptr()) };
+                                let codes = vcombine_u8(vand_u8(x, vdup_n_u8(0x0F)), vshr_n_u8::<4>(x));
+                                let w = table_values(&KVALUES_FP4, codes);
+                                let i = $mul16(zero, w, packed(64 * b + 16 * s));
+                                let dw = scales[usize::from(blk[s])];
+                                y = (dw * da[2 * b + s / 2]).mul_add(vaddvq_s32(i) as f32, y);
+                            }
+                        }
+                        *y_out = y;
+                    }
+                }
                 DTypeId::GgmlQ4K => {
                     for (row, y_out) in bytes.chunks_exact(row_bytes).zip(out) {
                         let mut y = 0.0f32;
@@ -238,6 +260,27 @@ macro_rules! define_products {
                                 let (q, a) = (&codes[32 * b..32 * b + 32], &a[32 * b..32 * b + 32]);
                                 let i = vaddvq_s32($dot16(&a[16..], &q[16..], $dot16(a, q, vdupq_n_s32(0))));
                                 y = (dw * da).mul_add(i as f32, y);
+                            }
+                            out[r * n + t] = y;
+                        }
+                    }
+                }
+                DTypeId::GgmlNvfp4 => {
+                    // Each sub-block of 16's scale.
+                    let mut dw = vec![0.0f32; cols / 16];
+                    for (r, row) in bytes.chunks_exact(row_bytes).enumerate() {
+                        for (b, blk) in row.chunks_exact(unit).enumerate() {
+                            let (d, w) = crate::quant::codes::nvfp4_block(blk);
+                            dw[4 * b..4 * b + 4].copy_from_slice(&d);
+                            codes[64 * b..64 * b + 64].copy_from_slice(&w);
+                        }
+                        for t in 0..n {
+                            let (a, da, _) = input.row(t);
+                            let mut y = 0.0f32;
+                            for (s, &dw) in dw.iter().enumerate() {
+                                let (q, a) = (&codes[16 * s..16 * s + 16], &a[16 * s..16 * s + 16]);
+                                let i = vaddvq_s32($dot16(a, q, vdupq_n_s32(0)));
+                                y = (dw * da[s / 2]).mul_add(i as f32, y);
                             }
                             out[r * n + t] = y;
                         }

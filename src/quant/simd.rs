@@ -18,9 +18,9 @@
 //!
 //! ## How it is fast and still the reference
 //!
-//! The decoders in `legacy.rs` and `kquants.rs` are the reference: plain loops over a block, written
-//! to be read beside ggml's C code. On a CPU with AVX2 this file does not call them. Its `x86` module has
-//! a second decoder for each format, written by hand with 8-wide instructions.
+//! The decoders in `legacy.rs` and `kquants.rs` are the reference: plain loops over a block, written to be read beside
+//! the formats' reference C code. On a CPU with AVX2 this file does not call them. Its `x86` module has a second
+//! decoder for each format, written by hand with 8-wide instructions.
 //!
 //! DECISION: the formats model files are made of have a hand-written AVX2 decoder each, and every
 //! one must return the bits of the reference decoder, which the tests demand on random blocks. The
@@ -32,7 +32,7 @@
 //! - The hand-written decoders, with the fused dot product, took a one-token step of a 0.5B model
 //!   from 27 ms to 21 ms and of a 1B model from 62 ms to 45 ms.
 //! - What is given up is the single transcription. What guards it is that the second one is never
-//!   trusted: it has no test of its own against ggml, only the requirement to equal the first.
+//!   trusted: it has no test of its own against the reference code, only the requirement to equal the first.
 //!
 //! Three things mattered more than the instructions chosen, and are easy to undo by accident. Each
 //! has a comment where it lives: values are written into memory that was not zeroed first

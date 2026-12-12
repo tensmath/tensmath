@@ -1,7 +1,7 @@
 //! The IQ types written: IQ4_NL and IQ4_XS (a table of 16 values), and IQ3_XXS, IQ3_S and IQ2_S (groups of levels
 //! that must be points of a grid).
 //!
-//! ggml's reference quantisers for IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S, and its grid searches.
+//! The reference quantisers for IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S, and their grid searches.
 //!
 //! ## The grids
 //!
@@ -10,8 +10,10 @@
 //! bytes among the table's distinct byte values (8 for the IQ3 grids, so 3 bits a level; 3 for IQ2_S's, 2 bits), with
 //! search values `2 l + 1`. A trial scale gives each value a level; where a group's levels are no grid point, the
 //! group takes the best of the grid points nearest it (its neighbours: those at the `nwant` nearest distinct squared
-//! distances, by distance and then index). ggml computes every pattern's neighbours at `ggml_quantize_init`; here each
-//! is computed the first time it is needed, once, and kept.
+//! distances, by distance and then index). Each pattern's neighbours are computed the first time they are needed,
+//! once, and kept.
+
+// ggml computes every pattern's neighbours at ggml_quantize_init.
 
 use std::sync::OnceLock;
 
@@ -20,7 +22,7 @@ use super::{clamp, nearest_int, pack_f16};
 use crate::generated::ggml_tables::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL};
 
 /// The index of the IQ4 table value nearest `v`: 15 minus the number of the 15 midpoints between neighbouring table
-/// values that lie above `v` (ggml's `best_index_int8`).
+/// values that lie above `v` (the reference's `best_index_int8`).
 fn iq4_index(v: f32) -> usize {
     static MID: OnceLock<[f32; 15]> = OnceLock::new();
     let mid = MID
@@ -63,7 +65,7 @@ fn iq4_scale(xb: &[f32]) -> f32 {
     d
 }
 
-/// The first value of largest magnitude by `if abs(v) > amax` (ggml's IQ4 loop), and that magnitude.
+/// The first value of largest magnitude by `if abs(v) > amax` (the IQ4 quantisers' loop), and that magnitude.
 fn largest_strict(x: &[f32]) -> (f32, f32) {
     let (mut amax, mut mx) = (0.0f32, 0.0f32);
     for &v in x {
@@ -78,9 +80,11 @@ fn largest_strict(x: &[f32]) -> (f32, f32) {
 /// IQ4_NL, 32 values to 18 bytes: the scale of `iq4_scale`, then each value the index of the table value nearest
 /// it at that scale.
 ///
-/// What llama-quantize writes for IQ4_NL (`quantize_iq4_nl(..., NULL)`, the 15 extra trial scales). DECISION: that
-/// one, not `quantize_row_iq4_nl_ref` (the first guess only), because model files are made by llama-quantize; it also gives a
-/// block below 1e-15 the index of 0 everywhere, where the reference leaves whatever the previous block wrote.
+/// IQ4_NL as model files are written: with the 15 extra trial scales. DECISION: that quantiser, not the reference
+/// one that keeps the first guess only, because model files are made with it; it also gives a block below 1e-15 the
+/// index of 0 everywhere, where the reference leaves whatever the previous block wrote.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_iq4_nl(..., NULL), what llama-quantize writes, not
+// quantize_row_iq4_nl_ref.
 pub fn iq4_nl(x: &[f32; 32]) -> [u8; 18] {
     let d = iq4_scale(x);
     let idd = if d != 0.0 { 1.0 / d } else { 0.0 };
@@ -96,7 +100,7 @@ pub fn iq4_nl(x: &[f32; 32]) -> [u8; 18] {
 /// magnitude (the first) over 32, each block's scale stored as `clamp(nearest_int(scale / d), -32, 31) + 32` (low four
 /// bits as nibbles of `scales_l`, high two in `scales_h`), and each value's index from `d` times that.
 ///
-/// ggml's reference quantiser for IQ4_XS.
+/// The reference quantiser for IQ4_XS.
 pub fn iq4_xs(x: &[f32; 256]) -> [u8; 136] {
     let mut scales = [0.0f32; 8];
     let (mut max_scale, mut amax_scale) = (0.0f32, 0.0f32);
@@ -259,7 +263,8 @@ fn pattern<L: Copy + Into<i64>>(levels: &[L], bits: u32) -> usize {
     levels.iter().enumerate().fold(0, |u, (i, &l)| u | ((l.into() as usize) << (bits as usize * i)))
 }
 
-/// The settings of a grid type's scale search (ggml's `kMaxQ`, ... as named here: `KMAX, KM2, NS, STEP, ..., ON0`).
+/// The settings of a grid type's scale search (the reference's `kMaxQ`, ... as named here: `KMAX, KM2, NS, STEP, ...,
+/// ON0`).
 struct GridSearch {
     grid: &'static Grid,
     /// Levels go from 0 to `kmax - 1`.
@@ -355,7 +360,7 @@ fn four_bit_scale(idd: f32, scale: f32) -> u8 {
     clamp(nearest_int(0.5 * (idd * scale - 1.0)), 0, 15) as u8
 }
 
-/// The largest of `xval` by ggml's `if (v > mx) mx = v` from the first.
+/// The largest of `xval` by `if (v > mx) mx = v` from the first.
 fn largest_of(xval: &[f32]) -> f32 {
     xval[1..].iter().fold(xval[0], |mx, &v| if v > mx { v } else { mx })
 }
@@ -365,7 +370,7 @@ fn largest_of(xval: &[f32]) -> f32 {
 /// each group of 4 a point of the 256-point grid. The block's 4-bit scale and its 28 sign bits make a word, and `d`
 /// is stored times 1.0125.
 ///
-/// ggml's reference quantiser for IQ3_XXS.
+/// The reference quantiser for IQ3_XXS.
 pub fn iq3_xxs(x: &[f32; 256]) -> [u8; 98] {
     let p = GridSearch { grid: iq3xxs_grid(), kmax: 8, km2: 15.0, ns: 15, step: 0.2, on0: true, refit_all: false };
     let mut b = [0u8; 98];
@@ -445,12 +450,12 @@ fn sign_bytes<const N: usize>(xb: &[f32]) -> [u8; N] {
 /// the choice is off the 512-point grid, `d` stored times 1.033 and the 4-bit scales as nibbles. Grid index bits 0..7
 /// go to `qs`, bit 8 of group k of block ib to bit k of `qh[ib]`.
 ///
-/// ggml's reference quantiser for IQ3_S, with one DECISION: a writer that does not need ggml's bytes writes group
-/// ib's indices and signs at qs[8 ib ..] and signs[4 ib ..], leaving a skipped group's bytes 0. So block ib's groups
-/// and signs are written at its own positions, where the dequantiser reads them. ggml advances its write positions only
-/// after a block that is not skipped, so after an all-zero block of 32 that is not the last, ggml writes the later
-/// groups 8 bytes and their signs 4 bytes early while their `qh` bits stay in place, and they decode wrongly. The bytes
-/// here are ggml's for every block with no all-zero block of 32 before a block with a value.
+/// The reference quantiser for IQ3_S, with one DECISION: group ib's indices and signs are written at qs[8 ib ..]
+/// and signs[4 ib ..], leaving a skipped group's bytes 0. So block ib's groups and signs are written at its own
+/// positions, where the dequantiser reads them. The reference advances its write positions only after a block that
+/// is not skipped, so after an all-zero block of 32 that is not the last, it writes the later groups 8 bytes and
+/// their signs 4 bytes early while their `qh` bits stay in place, and they decode wrongly. The bytes here are the
+/// reference's for every block with no all-zero block of 32 before a block with a value.
 pub fn iq3_s(x: &[f32; 256]) -> [u8; 110] {
     let p = GridSearch { grid: iq3s_grid(), kmax: 8, km2: 15.0, ns: 9, step: 0.2, on0: false, refit_all: true };
     let mut b = [0u8; 110];
@@ -500,7 +505,7 @@ pub fn iq3_s(x: &[f32; 256]) -> [u8; 110] {
 /// `qh[i8 / 4]` at bit 2 (i8 % 4), its signs in `qs[32 + i8]`. `d = max_scale / 31` stored times 0.9875, and the 4-bit
 /// scales as nibbles.
 ///
-/// ggml's reference quantiser for IQ2_S.
+/// The reference quantiser for IQ2_S.
 pub fn iq2_s(x: &[f32; 256]) -> [u8; 82] {
     let p = GridSearch { grid: iq2s_grid(), kmax: 3, km2: 5.0, ns: 9, step: 0.1, on0: true, refit_all: false };
     let mut b = [0u8; 82];

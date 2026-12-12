@@ -419,10 +419,11 @@ fn worker(shared: &Shared, index: usize, wide_only: bool) {
 ///
 /// DECISION: on Apple silicon the faster cores, not half the CPUs (it has no second thread per core, so half was a
 /// guess: right on an M6 or an M1 by chance, 6 of an 8 + 4 chip's 8, and 5 for a 4 + 6 chip's 4). The efficiency
-/// cores slow a token's products: llama.cpp on an M6, Llama-3.2-1B Q4_K_M, generates at 149 tokens/s on its 6
-/// faster cores and 134 on all 12 (2026-12-02); its prompts gain from all of them (561 to 726 tokens/s), which
-/// [`default_wide_threads`] takes up. The same rule is taken for the other chips with two kinds of core, as
-/// llama.cpp takes it for Intel's (its count of "math" cores); it has not been measured there with this library.
+/// cores slow a token's products: on an M6, Llama-3.2-1B Q4_K_M generates at 149 tokens/s on the 6 faster cores
+/// and 134 on all 12 (2026-12-02, [`performance_cores`]); its prompts gain from all of them (561 to 726 tokens/s),
+/// which [`default_wide_threads`] takes up. The same rule is taken for the other chips with two kinds of core (on
+/// Intel's hybrid chips, the performance cores); it has not been measured there with this library.
+// Measured with llama.cpp, which takes the same rule for Intel's hybrid chips (its count of "math" cores).
 pub fn default_threads() -> usize {
     let logical = thread::available_parallelism().map_or(1, |n| n.get());
     let fallback = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) { logical.div_ceil(2) } else { logical };

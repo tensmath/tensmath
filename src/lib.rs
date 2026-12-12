@@ -1,10 +1,9 @@
 //! # tensmath: the CPU arithmetic for running language models, with full-precision or quantised weights
 //!
-//! What a language model computes on the CPU, below the level of a model: the weights of a model file decoded
-//! from the formats they are stored in, dot products and matrix products with them, llama.cpp's packed 8-bit
-//! products, and the other operations of a model's graph, on a thread pool made for them. The library reads no
-//! files and knows no model: a caller hands it the bytes of a tensor and the name of their format
-//! ([`DTypeId`]).
+//! What a language model computes on the CPU, below the level of a model: the weights of a model file decoded from the
+//! formats they are stored in, dot products and matrix products with them, fast products with activations packed to 8
+//! bits, and the other operations of a model's graph, on a thread pool made for them. The library reads no files and
+//! knows no model: a caller hands it the bytes of a tensor and the name of their format ([`DTypeId`]).
 //!
 //! ```text
 //!   stored weights (bytes, DTypeId) --> quant, dtype --> f32 values
@@ -15,9 +14,9 @@
 //!
 //! ## Every result is defined
 //!
-//! Each computation here has a definition in plain scalar code: which float32 operations, in which order. The
-//! definitions follow ggml and llama.cpp (at commit f6d944f6d5d3), whose arithmetic they transcribe; where those
-//! leave an order to the runtime, the choice is fixed here and marked `DECISION`. The fast code for a CPU (AVX2 with FMA on x86-64, NEON on
+//! Each computation here has a definition in plain scalar code: which float32 operations, in which order. Each is
+//! stated in the comments of its reference function; where the arithmetic a definition follows leaves an order open,
+//! the choice is fixed here and marked `DECISION`. The fast code for a CPU (AVX2 with FMA on x86-64, NEON on
 //! AArch64) must give that definition's bits, and a test beside each demands it on the machine it runs on. So a
 //! result does not depend on the CPU or the thread count, and a kernel written elsewhere to the same definition (for
 //! a GPU, say) can be checked against it value for value.
@@ -33,13 +32,13 @@
 //! not defined.
 //!
 //! Two kinds of product with quantised weights are defined ([`linear::Precision`]): the exact one, the decoded
-//! weights summed in [`dot`]'s order, and the fast one, llama.cpp's integer arithmetic on activations packed to 8
-//! bits.
+//! weights summed in [`dot`]'s order, and the fast one, integer arithmetic on activations packed to 8-bit
+//! blocks.
 //!
 //! | module | what |
 //! |---|---|
 //! | [`dtype`] | the list of number formats, their names in model files and their sizes, and any stored format to f32 |
-//! | [`quant`] | ggml's block formats decoded (Q4_0 to IQ1_M, MXFP4, NVFP4) by their definitions, and 21 of them written as llama-quantize writes them |
+//! | [`quant`] | GGUF's block formats decoded (Q4_0 to IQ1_M, MXFP4, NVFP4) by their definitions, and 21 of them written as the reference encoder writes them |
 //! | [`dot`] | the dot product and attention's weighted sum, in one fixed order |
 //! | [`packing`], [`packed`] | the fast products: activations packed to 8-bit blocks, and integer products with them |
 //! | [`linear`] | matrix products of stored weight rows with activations, exact or fast |
@@ -47,7 +46,7 @@
 //! | [`math`] | `exp`, `tanh`, `sigmoid`, `cos` and `sin`, `ln` and powers, the same bits on every CPU and system |
 //! | [`hadamard`] | the transforms of Hadamard-folded weights |
 //! | [`pool`] | the thread pool all of it computes on |
-//! | [`generated`] | the format list and ggml's tables, generated: not to be edited by hand |
+//! | [`generated`] | the format list and the block formats' lookup tables, generated: not to be edited by hand |
 //! | [`error`] | the one error: arithmetic this library does not have |
 //!
 //! ## Dependencies

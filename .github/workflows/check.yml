@@ -1,4 +1,4 @@
-# The check for each push and each pull request: `make check` (formatting, the ASCII rule, clippy, the docs and the
+# The check for each push to main and each pull request: `make check` (formatting, the ASCII rule, clippy, the docs and the
 # tests, plainly and optimised) on the three kinds of machine whose SIMD code the library has, and `make targets`
 # (clippy for the targets that compile none of it).
 #
@@ -8,6 +8,9 @@
 name: check
 on:
   push:
+    # main alone: a release branch is checked by its pull request's run (a run for its push as well was a
+    # second check of the same commit, which once waited on a macOS runner for half an hour).
+    branches: [main]
   pull_request:
 permissions:
   contents: read

@@ -7,11 +7,11 @@
 //! - **NVFP4**: NVIDIA's variant: E2M1 values with an 8-bit float scale (UE4M3) per 16 elements.
 //! - **Q1_0, Q2_0**: 1-bit and 2-bit codes with one f16 scale per block.
 //!
-//! As ggml defines them, with its helpers `e8m0_half` and `ue4m3_half` (below).
+//! As the formats define them, with the helpers `e8m0_half` and `ue4m3_half` (below).
 //!
 //! ## The "half" scale convention
 //!
-//! ggml stores FP4 values doubled: `KVALUES_FP4` holds 0, 1, 2, 3, 4, 6, 8, 12 (and negatives), twice
+//! The FP4 table holds the values doubled: `KVALUES_FP4` holds 0, 1, 2, 3, 4, 6, 8, 12 (and negatives), twice
 //! the E2M1 values 0, 0.5, 1, 1.5, 2, 3, 4, 6, so they fit in integers. The scale decoders below halve
 //! the scale to compensate, so `kvalue * half-scale` is the true value.
 
@@ -42,6 +42,18 @@ pub(crate) fn e8m0_half(x: u8) -> f32 {
 ///   result = value * 0.5
 /// ```
 pub(crate) fn ue4m3_half(x: u8) -> f32 {
+    ue4m3_half_computed(x)
+}
+
+/// [`ue4m3_half`] of every byte, computed once: a lookup for the kernels that convert a scale for every 16 values
+/// (NEON's; AVX2's convert eight at once in a register).
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn ue4m3_half_table() -> &'static [f32; 256] {
+    static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|x| ue4m3_half_computed(x as u8)))
+}
+
+fn ue4m3_half_computed(x: u8) -> f32 {
     if x == 0 || x == 0x7F {
         return 0.0;
     }

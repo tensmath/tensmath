@@ -1,17 +1,18 @@
-//! The scale searches of ggml's K-type quantisers: `make_qx_quants`, `make_q3_quants` and `make_qkx2_quants`.
+//! The scale searches of the K-type reference quantisers: `make_qx_quants`, `make_q3_quants` and `make_qkx2_quants`.
 //!
-//! ggml's scale searches (`make_qx_quants`, `make_qkx2_quants`, ... in `ggml-quants.c`), with their names: each choose,
-//! for a few values, a
-//! scale (and for `make_qkx2_quants` a minimum) and an integer level for each value, trying several scales and
-//! keeping the one of least weighted error. Every float operation is one float32 operation in ggml's order;
-//! an integer operand becomes a float32 first.
+//! The reference's scale searches, with their names: each choose, for a few values, a scale (and for
+//! `make_qkx2_quants` a minimum) and an integer level for each value, trying several scales and keeping the one of
+//! least weighted error. Every float operation is one float32 operation in the reference's order; an integer
+//! operand becomes a float32 first.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c make_qx_quants, make_q3_quants, make_qkx2_quants
 
 use super::{clamp, nearest_int};
 
 /// GROUP_MAX_EPS: a group whose largest magnitude is below it is all zeros.
 pub(super) const GROUP_MAX_EPS: f32 = 1e-15;
 
-/// ggml's `0.1f`: the float32 nearest 0.1 (`F01`).
+/// C's `0.1f`: the float32 nearest 0.1 (`F01`).
 pub(super) const F01: f32 = 0.1;
 
 /// The first value of largest magnitude (`if abs(v) > amax`) and that magnitude.

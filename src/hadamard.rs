@@ -10,10 +10,12 @@
 //!   token_embd (latent):  row z of the table  ->  embedding_transform(z) = s * (H z)
 //! ```
 //!
-//! As llama.cpp at f6d944f6d5d3 (and the PrismML fork) computes them: `input_transform` and `embedding_transform`
-//! compute `H x` with `fwht`, llama.cpp's fast Walsh-Hadamard transform (`ggml_compute_forward_fwht`, ggml-cpu/ops.cpp;
-//! the CUDA backend's `fwht_cuda` takes the same steps): "every value times 1.0f / sqrtf(n) first, then the
-//! butterflies (u, v) -> (u + v, u - v) of span 1, 2, 4, ..., n/2", in float32, in both modes.
+//! `input_transform` and `embedding_transform` compute `H x` with a fast Walsh-Hadamard transform: every value times
+//! `1.0f / sqrtf(n)` first, then the butterflies (u, v) -> (u + v, u - v) of span 1, 2, 4, ..., n/2, in float32, in
+//! both modes.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ops.cpp ggml_compute_forward_fwht (and the PrismML fork): the
+// transform; the CUDA backend's fwht_cuda takes the same steps.
 
 use std::sync::Arc;
 
@@ -26,7 +28,7 @@ use super::pool;
 pub struct Hadamard {
     /// The block size `n` of `H`, a power of two.
     block: usize,
-    /// `1 / sqrtf(n)`, as llama.cpp computes it.
+    /// `1.0f / sqrtf(n)`, in float32.
     scale: f32,
     /// `sign_mode` explicit: one vector of +-1 per input width. `None` for identity (all +1).
     signs: Option<Vec<(usize, Vec<f32>)>>,
@@ -67,7 +69,7 @@ impl Hadamard {
         }
     }
 
-    /// `H` applied to each block of `row` in place, as llama.cpp's fast Walsh-Hadamard transform (module docs).
+    /// `H` applied to each block of `row` in place, by the fast Walsh-Hadamard transform (module docs).
     fn blocks(&self, row: &mut [f32]) {
         let n = self.block;
         for block in row.chunks_exact_mut(n) {
@@ -160,7 +162,8 @@ impl InputTransform {
 }
 
 /// `embedding_transform(z)` of `algorithms.hadamard` for each row of `rows` (`width` values each), in place: `H`
-/// per block, then the signs (llama.cpp's `build_inp_embd`: the product with `H`, then `ggml_mul` by the signs).
+/// per block, then the signs (the product with `H`, then an elementwise product with the signs).
+// UPSTREAM llama.cpp f6d944f6d5d3 src/llama-graph.cpp build_inp_embd (ggml_mul by the signs).
 ///
 /// # Errors
 ///

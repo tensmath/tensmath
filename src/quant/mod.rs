@@ -1,9 +1,8 @@
-//! # Dequantising ggml block formats
+//! # Dequantising GGUF's block formats
 //!
-//! ggml (llama.cpp's tensor library) stores most model weights *quantised*: in small integers plus a
-//! few floating-point scales, in fixed-size **blocks**. A block holds a group of consecutive elements
-//! together with the scales needed to decode them. For example, a Q8_0 block is 34 bytes holding 32
-//! elements:
+//! Quantised GGUF files store most model weights in small integers plus a few floating-point scales, in fixed-size
+//! **blocks**. A block holds a group of consecutive elements together with the scales needed to decode them. For
+//! example, a Q8_0 block is 34 bytes holding 32 elements:
 //!
 //! ```text
 //!   Q8_0 block:  [ d: f16 ][ q0 q1 ... q31: i8 ]        element i = q_i * d
@@ -14,18 +13,17 @@
 //! tables ("grids") of common patterns.
 //!
 //! *Dequantising* turns blocks back into f32 values. This module does that for every block type
-//! ggml defines, and the PrismML fork's.
+//! GGUF defines, and the PrismML fork's.
 //!
-//! ## How the code relates to ggml
+//! ## How the code relates to the formats' definitions
 //!
-//! The functions here transcribe ggml's dequantisers (`dequantize_row_*` in ggml-quants.c) line by line,
-//! keeping their variable names, so the two can be read side by side; tests/dequant_oracle.rs checks them against
-//! gguf-py, llama.cpp's Python library. The lookup tables come from
-//! [`crate::generated::ggml_tables`].
+//! The functions here transcribe the formats' reference dequantisers line by line, keeping their variable names,
+//! so the two can be read side by side; tests/dequant_oracle.rs checks them against the reference Python decoder.
+//! The lookup tables come from [`crate::generated::ggml_tables`].
 //!
-//! gguf-py computes in 64-bit floats; ggml computes in f32, and the results agree after rounding to f32. These
-//! functions compute in f32, **in the same order of
-//! operations as ggml**, so their results are bit-identical to llama.cpp's.
+//! These functions compute in f32, **in the same order of operations as the reference C dequantisers**, so each
+//! block decodes to exactly the values its format defines, bit for bit. (The Python decoder computes in 64-bit
+//! floats, and agrees after rounding to f32.)
 //!
 //! | file | formats |
 //! |---|---|
@@ -34,7 +32,7 @@
 //! | [`iquants`] | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS |
 //! | [`small`] | TQ1_0, TQ2_0 (ternary), MXFP4, NVFP4 (4-bit floats), Q1_0, Q2_0 |
 //! | [`prism`] | PQ2_0, PTQ1_0, PQ1_0, PQ2_0M (the PrismML fork's own) |
-//! | [`encode`] | the other direction, for 21 of the formats: float32 values to blocks, as llama-quantize writes them |
+//! | [`encode`] | the other direction, for 21 of the formats: float32 values to blocks, as the reference writes them |
 //!
 //! Each of those files has one function a format, `dequant_<format>(block, out)`: `block` is one block's bytes and
 //! `out` room for its values, exactly (the sizes are the format's, in each function's description), and less of
@@ -42,11 +40,14 @@
 //!
 //! ## Speed
 //!
-//! These are the *reference* implementations: plain and easy to check against ggml. `simd.rs` (not part of
-//! the API: [`crate::dtype::to_f32`] and [`crate::linear`] call it) decodes whole rows with the CPU's vector
+//! These are the *reference* implementations: plain and easy to check against the formats' definitions. `simd.rs` (not
+//! part of the API: [`crate::dtype::to_f32`] and [`crate::linear`] call it) decodes whole rows with the CPU's vector
 //! instructions, every format on x86-64 with AVX2 and on AArch64; its results are the reference's, bit for bit. A
 //! kernel written elsewhere, for a GPU say, can be tested against these in the same way.
 
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c dequantize_row_*: the decoders. The reference Python decoder
+// is gguf-py, at the same commit.
+//
 // The decoders index arrays with loop counters (`for j in 0..16 { y[j] = ... qs[j] ... }`) instead of
 // iterators, because that keeps them line-for-line comparable with ggml's C code. Readability against it matters
 // more here than the iterator style clippy prefers.
@@ -228,12 +229,11 @@ pub fn can_quantize(dtype: DTypeId) -> bool {
 
 /// Quantises f32 values to blocks of `dtype`, appending their bytes to `out`.
 ///
-/// Each block is written by ggml's quantiser for its format with no importance matrix, which is what llama-quantize
-/// writes without one: Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, TQ1_0,
-/// TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0 ([`encode`], which has one function a format and the two places it departs from
-/// ggml's reference). The other block formats are read only: IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M need an importance
-/// matrix, which this library does not have yet, and Q8_1, Q8_K and the PrismML fork's formats are not
-/// written by ggml's quantisers.
+/// Each block is written as its format's reference quantiser writes it with no importance matrix: Q4_0, Q4_1, Q5_0,
+/// Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0
+/// ([`encode`], which has one function a format and the two places it departs from the reference). The other block
+/// formats are read only: IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M need an importance matrix, which this library does not have
+/// yet, and Q8_1, Q8_K and the PrismML fork's formats are not written by the reference quantisers.
 ///
 /// Blocks are independent, so a row is written as its blocks in turn; long inputs are spread over the thread pool,
 /// which changes no byte.
@@ -282,7 +282,7 @@ pub fn quantize(dtype: DTypeId, values: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// `-1.0` if bit `j` of the sign byte `s` is set, else `1.0`, using ggml's `kmask_iq2xs` table
+/// `-1.0` if bit `j` of the sign byte `s` is set, else `1.0`, using the `kmask_iq2xs` table
 /// (whose entry `j` is `1 << j`).
 #[inline]
 fn sign(s: u8, j: usize) -> f32 {
@@ -295,7 +295,7 @@ mod tests {
     use super::*;
     use crate::dtype::DTypeKind;
 
-    /// The geometry repeated in FORMATS matches the generated registry, and every ggml block type in
+    /// The geometry repeated in FORMATS matches the generated registry, and every GGUF block type in
     /// the registry has a decoder.
     #[test]
     fn every_block_type_has_a_decoder_with_the_registry_geometry() {

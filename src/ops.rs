@@ -8,11 +8,12 @@
 use crate::dot::{self, dot};
 use crate::{math, pool};
 
-/// `rms_norm(x, eps) * w` over each row of `width` values (`ggml_rms_norm`, then the weight):
+/// `rms_norm(x, eps) * w` over each row of `width` values (the normalisation, then the weight):
 ///
 /// ```text
 ///   y_i = x_i / sqrt(mean(x^2) + eps) * w_i
 /// ```
+// As ggml_rms_norm, then the weight.
 pub fn rms_norm(x: &mut [f32], width: usize, eps: f32, w: &[f32]) {
     // Rows spread over the thread pool for a prompt (each row as before).
     for_rows(x, width, |row| {
@@ -39,7 +40,8 @@ fn for_rows(x: &mut [f32], width: usize, f: impl Fn(&mut [f32]) + Sync) {
 }
 
 /// SITU of inkling2_loop's experts, written into `g`: "situ_beta * tanh(gate / situ_beta) * sigmoid(gate) *
-/// (situ_lb * tanh(up / situ_lb) if situ_lb > 0 else up)" (llama.cpp's LLM_FFN_SITU), in that order.
+/// (situ_lb * tanh(up / situ_lb) if situ_lb > 0 else up)", in that order.
+// llama.cpp's LLM_FFN_SITU.
 pub fn situ(g: &mut [f32], u: &[f32], beta: f32, linear_beta: f32) {
     for (gi, &ui) in g.iter_mut().zip(u) {
         let up = if linear_beta > 0.0 { linear_beta * math::tanh(ui / linear_beta) } else { ui };
@@ -58,7 +60,7 @@ pub fn swiglu(g: &mut [f32], u: &[f32]) {
     pool::global().for_each_chunk_mut(g, PER_TASK, |task, piece| math::swiglu_slice(piece, &u[task * PER_TASK..]));
 }
 
-/// gpt-oss's activation (llama.cpp's `swiglu_oai`), written into `g`:
+/// gpt-oss's activation, written into `g`:
 /// `x = min(g, 7); y = clip(u, -7, 7); x / (1 + exp(-1.702 x)) * (y + 1)`.
 pub fn swiglu_oai(g: &mut [f32], u: &[f32]) {
     const PER_TASK: usize = 2048;
@@ -80,10 +82,11 @@ pub fn swiglu_oai(g: &mut [f32], u: &[f32]) {
 ///   gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * x * (1 + 0.044715 * x * x)))
 /// ```
 ///
-/// The formula is evaluated in f32 for each value. ggml's CPU backend looks the result up in a table of F16 values
-/// instead; using that table brought results no closer to llama.cpp's in the comparisons made.
+/// The formula is evaluated in f32 for each value, not looked up in a table.
 ///
 /// Spread over the thread pool, as [`swiglu`] is.
+// ggml's CPU backend looks the result up in a table of F16 values instead; using that table brought results no
+// closer to llama.cpp's in the comparisons made.
 pub fn geglu(g: &mut [f32], u: &[f32]) {
     const PER_TASK: usize = 2048;
     debug_assert_eq!(g.len(), u.len());
@@ -113,14 +116,14 @@ fn gelu_tanh_with(x: &mut [f32], finish: impl Fn(usize, f32) -> f32) {
     }
 }
 
-/// `gelu_tanh(x)` in place, the GELU of ggml and of `torch.nn.GELU(approximate="tanh")`:
+/// `gelu_tanh(x)` in place, the GELU of `torch.nn.GELU(approximate="tanh")`:
 ///
 /// ```text
 ///   y = 0.5 * x * (1 + tanh(sqrt(2 / pi) * x * (1 + 0.044715 * x * x)))
 /// ```
 ///
-/// evaluated in f32 for each value, with [`math::tanh`]. ggml's CPU backend looks the result up in a table of F16
-/// values instead. [`geglu`] is this times a second row.
+/// evaluated in f32 for each value, with [`math::tanh`], not looked up in a table. [`geglu`] is this times a second
+/// row.
 pub fn gelu_tanh(x: &mut [f32]) {
     pool::global().for_each_chunk_mut(x, 4096, |_, piece| gelu_tanh_with(piece, |_, gelu| gelu));
 }
@@ -150,8 +153,8 @@ pub fn gelu_erf(x: &mut [f32]) {
 /// ```
 ///
 /// The sums are the defined ones ([`dot::sum`], [`dot()`]). A model's graph gives the expression and leaves its
-/// rounding to the runtime; a reference that scales by the reciprocal instead (ggml) is
-/// [`layer_norm_scaled`], whose results differ from these in the last bits.
+/// rounding to the runtime; the order that scales by the reciprocal instead is [`layer_norm_scaled`], whose
+/// results differ from these in the last bits.
 pub fn layer_norm(x: &mut [f32], width: usize, eps: f32, w: &[f32], b: &[f32]) {
     for_rows(x, width, |row| {
         let mean = dot::sum(row) / width as f32;
@@ -166,15 +169,16 @@ pub fn layer_norm(x: &mut [f32], width: usize, eps: f32, w: &[f32], b: &[f32]) {
     });
 }
 
-/// `layer_norm(x, w, b, eps)` over each row of `width` values, in place, in ggml's order (`ggml_norm`, then the
-/// weight and the bias): the centred values are multiplied by one reciprocal a row,
+/// `layer_norm(x, w, b, eps)` over each row of `width` values, in place, normalised first, then the weight and the
+/// bias: the centred values are multiplied by one reciprocal a row,
 ///
 /// ```text
 ///   mean = sum(x) / width;   c = x - mean;   var = dot(c, c) / width
 ///   y_i = c_i * (1 / sqrt(var + eps)) * w_i + b_i
 /// ```
 ///
-/// BERT's layer norm as llama.cpp computes it. [`layer_norm`] divides each value instead.
+/// BERT's layer norm, computed this way. [`layer_norm`] divides each value instead.
+// As ggml_norm, then the weight and the bias: BERT's layer norm as llama.cpp computes it.
 pub fn layer_norm_scaled(x: &mut [f32], width: usize, eps: f32, w: &[f32], b: &[f32]) {
     for_rows(x, width, |row| {
         let mean = dot::sum(row) / width as f32;
@@ -218,7 +222,7 @@ pub fn softmax(s: &mut [f32]) {
 }
 
 /// [`softmax`] with one more logit, `sink`, which counts in the maximum and the sum and carries no value
-/// (gpt-oss's attention sinks, as llama.cpp adds them: `m = max(s + [sinks[hh]]); e =
+/// (gpt-oss's attention sinks: `m = max(s + [sinks[hh]]); e =
 /// [exp(x - m) for x in s]; tot = sum(e) + exp(sinks[hh] - m)`). The sum of `e` is the defined one, then the
 /// sink's term is added.
 pub fn softmax_with_sink(s: &mut [f32], sink: f32) {
@@ -233,8 +237,7 @@ pub fn softmax_with_sink(s: &mut [f32], sink: f32) {
     }
 }
 
-/// The RoPE parameters the graph passes to `ggml_rope_ext`, with no
-/// user overrides.
+/// The RoPE parameters of a model's graph, with no user overrides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RopeParams {
     /// Base frequency.
@@ -253,7 +256,9 @@ pub struct RopeParams {
     pub n_ctx_orig: usize,
 }
 
-/// `ggml_rope_yarn_corr_dims` (ggml's `ggml.c`).
+/// YaRN's correction dimensions: the pairs from `beta_fast`'s (rounded down, at least 0) to `beta_slow`'s (rounded
+/// up, at most `n_dims - 1`), over which it mixes the two angles.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml.c ggml_rope_yarn_corr_dims
 fn yarn_corr_dims(n_dims: usize, n_ctx_orig: usize, freq_base: f32, beta_fast: f32, beta_slow: f32) -> [f32; 2] {
     let dim = |r: f32| {
         n_dims as f32 * math::ln(n_ctx_orig as f32 / (r * 2.0 * std::f32::consts::PI)) / (2.0 * math::ln(freq_base))
@@ -261,7 +266,7 @@ fn yarn_corr_dims(n_dims: usize, n_ctx_orig: usize, freq_base: f32, beta_fast: f
     [dim(beta_fast).floor().max(0.0), dim(beta_slow).ceil().min(n_dims as f32 - 1.0)]
 }
 
-/// The angle of ggml's `rope_yarn` for one pair: `theta = freq_scale * theta_extrap`, mixed back
+/// YaRN's angle for one pair: `theta = freq_scale * theta_extrap`, mixed back
 /// towards `theta_extrap` over the pairs between the two limits when YaRN is on.
 fn yarn_theta(theta_extrap: f32, freq_scale: f32, corr: [f32; 2], i0: usize, ext_factor: f32) -> f32 {
     let theta = freq_scale * theta_extrap;
@@ -273,7 +278,7 @@ fn yarn_theta(theta_extrap: f32, freq_scale: f32, corr: [f32; 2], i0: usize, ext
     theta * (1.0 - mix) + theta_extrap * mix
 }
 
-/// What `rope_yarn` multiplies every cos and sin by: the attention factor, times `1 + 0.1 ln(1 / freq_scale)` when
+/// What YaRN multiplies every cos and sin by: the attention factor, times `1 + 0.1 ln(1 / freq_scale)` when
 /// YaRN is on. The same for every pair of a table.
 fn yarn_mscale(p: &RopeParams) -> f32 {
     if p.ext_factor == 0.0 { p.attn_factor } else { p.attn_factor * (1.0 + 0.1 * math::ln(1.0 / p.freq_scale)) }
@@ -288,17 +293,18 @@ fn turns(angles: &[f32], mscale: f32, row: &mut [f32]) {
     }
 }
 
-/// `ggml_rope_ext(x, pos, n_rot, mode, p, freq_factors)`'s rotation, in place.
+/// The rotary position embedding (RoPE) of `x`, in place.
 ///
 /// `x` is `[n, heads, d]`. In each head, the first `n_rot` values are rotated in pairs; NORM pairs
 /// `(i0, i0 + 1)`, NEOX pairs `(i0/2, i0/2 + n_rot/2)`. For pair `i0/2` at position `p`:
 ///
 /// ```text
-///   theta = p * base^(-i0/n_rot)          built by repeated f32 multiplication, as ggml does
+///   theta = p * base^(-i0/n_rot)          built by repeated f32 multiplication
 ///   (x0, x1) -> (x0 cos - x1 sin, x0 sin + x1 cos)
 /// ```
 ///
 /// `freq_factors` (Llama 3's `rope_freqs`) divide theta per pair.
+// As ggml_rope_ext(x, pos, n_rot, mode, p, freq_factors).
 #[allow(clippy::too_many_arguments)]
 pub fn rope(
     x: &mut [f32],
@@ -333,12 +339,13 @@ pub fn rope_apply(x: &mut [f32], table: &[f32], heads: usize, d: usize, n_rot: u
     }
 }
 
-/// The cos and sin of ggml's `rope_multi` (Qwen 3.5's IMROPE when `interleaved`), for tokens
+/// The cos and sin of multi-section RoPE (Qwen 3.5's IMROPE when `interleaved`), for tokens
 /// with four positions each (t, h, w, e): pair `i` takes its angle from the one its section names.
 /// The rotation itself is NEOX's ([`rope_apply`] with `neox`).
 ///
-/// Step for step as ggml: the four angles start at the four positions
-/// and are all multiplied by `theta_scale` at every pair, in f32, as ggml does.
+/// Step by step: the four angles start at the four positions and are all multiplied by `theta_scale` at every
+/// pair, in f32.
+// As ggml's rope_multi, step for step.
 pub fn rope_table_multi(
     pos4: &[[usize; 4]],
     n_rot: usize,

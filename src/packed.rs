@@ -9,7 +9,7 @@
 //!   x (f32) --PackedRows::pack--> int8 values, one scale per block, block sums
 //!                                        |  read by every product of x with weights of that packing
 //!   weight rows: Q4_0, Q5_0, Q8_0, ------+--> products --> out[r * n + t]
-//!                MXFP4, IQ4_NL (Q8_0 packing),
+//!                MXFP4, NVFP4, IQ4_NL (Q8_0 packing),
 //!                Q4_K, Q5_K, Q6_K, Q2_K,
 //!                Q3_K, IQ4_XS, the IQ3, IQ2,
 //!                IQ1 and TQ formats (Q8_K)
@@ -17,16 +17,17 @@
 //!
 //! ## The definition
 //!
-//! llama.cpp leaves one thing to each implementation: its vec_dot kernels sum integer products per block and scale
-//! by the weight's and the row's block scales in float32, and the order of those sums depends on the kernel. This
-//! file's order, for one weight row and one packed row `a` with block scales `da`: `y`
-//! starts at 0 and takes the blocks in order; `fma(p, q, r)` is `p * q + r` rounded once; the integer sums
-//! `I` and `M` become f32 rounded to nearest, which is exact below 2^24, so always for a block of 32.
+//! The products sum integer products per block and scale them by the weight's and the row's block scales in float32,
+//! and this file fixes the order of those sums. For one weight row and one packed row `a` with block scales `da`: `y`
+//! starts at 0 and takes the blocks in order; `fma(p, q, r)` is `p * q + r` rounded once; the integer sums `I` and `M`
+//! become f32 rounded to nearest, which is exact below 2^24, so always for a block of 32.
 //!
 //! ```text
 //!   Q4_0, Q5_0, Q8_0, each block of 32:   I = sum w*a   w = q - 8, q - 16, q: the weight over its scale dw
 //!   MXFP4, each block of 32:                            w = KVALUES_FP4[q], dw = e8m0_half(e)
 //!   IQ4_NL, each block of 32:                           w = KVALUES_IQ4NL[q], dw = d
+//!   NVFP4, each sub-block of 16:                        w = KVALUES_FP4[q], dw = ue4m3_half(d[s]), and da the
+//!                                                       scale of the packed block of 32 that holds the sub-block
 //!                                         y = fma(dw * da, I, y)
 //!   Q4_K, Q5_K, each block of 256:        I = sum over the 8 sub-blocks s of sc[s] * sum q*a
 //!                                         M = sum over s of m[s] * sum a
@@ -59,11 +60,12 @@
 //! [`product_reference`], and the tests demand it. The fast mode then gives the same results on every
 //! CPU, and a prompt gives the bits of its tokens taken one at a time.
 //!
-//! The order in which one output's float32 per-block results are added is not something llama.cpp fixes; K may be
+//! The order in which one output's float32 per-block results are added is not fixed by the formats; K may be
 //! summed in pieces cut at block boundaries, which a runtime should choose from the shape alone, not from the device,
 //! and add in a fixed order. This library adds a row's blocks in order, one piece: a choice from the shape alone, the
-//! same on every device. llama.cpp's CUDA backend splits K by the device's multiprocessors (stream-K); the fixed order costs a GPU kernel that follows it
-//! the last partly empty round on matrices of few row tiles (measured on tenslib's, 2026-11-29).
+//! same on every device, which rules out splitting K by the device's multiprocessors (stream-K): the fixed order
+//! costs a GPU kernel that follows it the last partly empty round on matrices of few row tiles (measured on
+//! tenslib's, 2026-11-29).
 //!
 //! ## How it is fast
 //!
@@ -110,8 +112,8 @@
 //!   codes up in a table of signed bytes, are computed as Q8_0's signed values are (one token against 2048 x 2048
 //!   MXFP4 weights on the i7-10700K: 12 -> 94 billion products a second; 64 tokens 121 -> 264; an M6 59 -> 167 and
 //!   137 -> 460).
-//! - Q4_1 and Q5_1 (Q8_1 packing): [`crate::linear`] computes their exact product. Every format of llama.cpp's Q8_0
-//!   and Q8_K packings has integer products here.
+//! - Q4_1 and Q5_1 (Q8_1 packing): [`crate::linear`] computes their exact product. Every format of the Q8_0 and
+//!   Q8_K packings has integer products here.
 //! - x86-64 without AVX2 and FMA, and other processors: [`product_reference`], correct and slow.
 
 use super::packing::{PackedRows, Packing};
@@ -123,9 +125,12 @@ use crate::quant::{f16_at, u32_at};
 /// The formats that have integer products here, and the packing each reads.
 pub fn kernel_packing(dtype: DTypeId) -> Option<Packing> {
     match dtype {
-        DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlMxfp4 | DTypeId::GgmlIq4Nl => {
-            Some(Packing::Q8_0)
-        }
+        DTypeId::GgmlQ4_0
+        | DTypeId::GgmlQ5_0
+        | DTypeId::GgmlQ8_0
+        | DTypeId::GgmlMxfp4
+        | DTypeId::GgmlNvfp4
+        | DTypeId::GgmlIq4Nl => Some(Packing::Q8_0),
         DTypeId::GgmlQ4K
         | DTypeId::GgmlQ5K
         | DTypeId::GgmlQ6K
@@ -152,6 +157,7 @@ fn block_bytes(dtype: DTypeId) -> usize {
         DTypeId::GgmlQ5_0 => 22,
         DTypeId::GgmlQ8_0 => 34,
         DTypeId::GgmlMxfp4 => 17,
+        DTypeId::GgmlNvfp4 => 36,
         DTypeId::GgmlQ4K => 144,
         DTypeId::GgmlQ5K => 176,
         DTypeId::GgmlQ6K => 210,
@@ -172,6 +178,16 @@ fn block_bytes(dtype: DTypeId) -> usize {
     }
 }
 
+/// Values of one stored block, for the formats of [`kernel_packing`]: the packing's block, but 64 for NVFP4 (two
+/// packed blocks of 32).
+fn block_values(dtype: DTypeId) -> usize {
+    if dtype == DTypeId::GgmlNvfp4 {
+        64
+    } else {
+        kernel_packing(dtype).expect("a format with integer products").block()
+    }
+}
+
 /// `out[r * n + t]` = [`product_reference`] of weight row `r` with packed row `t` of `input`, for every
 /// row of `bytes` (rows of `row_bytes` bytes) and every row of `input` (`n` of them).
 ///
@@ -182,7 +198,7 @@ fn block_bytes(dtype: DTypeId) -> usize {
 pub fn products(dtype: DTypeId, bytes: &[u8], row_bytes: usize, input: &PackedRows, out: &mut [f32]) {
     let packing = kernel_packing(dtype).expect("a format with integer products");
     assert_eq!(packing, input.packing(), "{dtype:?} reads the {packing:?} packing");
-    assert_eq!(row_bytes, input.cols() / packing.block() * block_bytes(dtype), "a row of {} values", input.cols());
+    assert_eq!(row_bytes, input.cols() / block_values(dtype) * block_bytes(dtype), "a row of {} values", input.cols());
     let rows = bytes.len() / row_bytes.max(1);
     assert!(rows * row_bytes == bytes.len() && out.len() == rows * input.n(), "one value per row and token");
     // A kernel of the format's own, or for several tokens one of the layouts those kernels take.
@@ -275,6 +291,17 @@ pub fn product_reference(dtype: DTypeId, row: &[u8], input: &PackedRows, t: usiz
             let blocks: Vec<Q2Block> = row.chunks_exact(block_bytes(dtype)).map(q2_block).collect();
             return q2_product(&blocks, input, t);
         }
+        DTypeId::GgmlNvfp4 => {
+            for (b, blk) in row.chunks_exact(block_bytes(dtype)).enumerate() {
+                let (d, w) = crate::quant::codes::nvfp4_block(blk);
+                for (s, &dw) in d.iter().enumerate() {
+                    let span = 64 * b + 16 * s..64 * b + 16 * s + 16;
+                    let i: i32 =
+                        w[16 * s..16 * s + 16].iter().zip(&a[span]).map(|(&w, &a)| i32::from(w) * i32::from(a)).sum();
+                    y = (dw * da[2 * b + s / 2]).mul_add(i as f32, y);
+                }
+            }
+        }
         DTypeId::GgmlQ3K
         | DTypeId::GgmlIq4Xs
         | DTypeId::GgmlIq2Xxs
@@ -349,11 +376,11 @@ fn signed16_product(blocks: &[Signed16], input: &PackedRows, t: usize) -> f32 {
 /// A block of Q4_0, Q5_0 or Q8_0 as integers: its scale `dw`, and each value over that scale (`w` in the
 /// module header), in element order.
 ///
-/// The ggml_q4_0, ggml_q5_0, ggml_q8_0 layout (as `quant::legacy` reads them): Q4_0
+/// The Q4_0, Q5_0, Q8_0 layout (as `quant::legacy` reads them): Q4_0
 /// `((qs[j] & 0x0F) - 8) * d` for element j and `((qs[j] >> 4) - 8) * d` for j + 16; Q5_0 the same with the
-/// fifth bits `qh` bit j and bit j + 16, minus 16; Q8_0 `qs[j] * d`. ggml_mxfp4 (`quant::small`):
+/// fifth bits `qh` bit j and bit j + 16, minus 16; Q8_0 `qs[j] * d`. MXFP4 (`quant::small`):
 /// `KVALUES_FP4[qs[j] & 0x0F] * e8m0_half(e)` for element j and the high nibble for j + 16, so `w` is the
-/// table value and `dw` the half scale. ggml_iq4_nl (`quant::iquants::dequant_iq4_nl`): the same with
+/// table value and `dw` the half scale. IQ4_NL (`quant::iquants::dequant_iq4_nl`): the same with
 /// KVALUES_IQ4NL and the f16 scale `d`.
 fn legacy_block(dtype: DTypeId, b: &[u8]) -> (f32, [i32; 32]) {
     let mut w = [0i32; 32];
@@ -399,7 +426,7 @@ fn legacy_block(dtype: DTypeId, b: &[u8]) -> (f32, [i32; 32]) {
 /// A block of Q4_K or Q5_K as integers: `d`, `dmin`, the 8 sub-block scales and minimums, and the 256
 /// codes in element order, value i being `d * sc[i / 32] * q[i] - dmin * m[i / 32]`.
 ///
-/// The ggml_q4_k, ggml_q5_k layout (as `quant::kquants` reads them): bytes `qs[32 j +
+/// The Q4_K, Q5_K layout (as `quant::kquants` reads them): bytes `qs[32 j +
 /// l]` hold element `64 j + l` (low nibble, sub-block 2 j) and `64 j + 32 + l` (high nibble, 2 j + 1);
 /// Q5_K's fifth bit of those elements is bit 2 j, and 2 j + 1, of `qh[l]`.
 #[allow(clippy::type_complexity)]
@@ -424,7 +451,7 @@ fn k4_block(dtype: DTypeId, b: &[u8]) -> (f32, f32, [i32; 8], [i32; 8], [i32; 25
 /// A block of Q6_K as integers: `d`, the 16 sub-block scales, and the 256 codes (0 to 63) in element order,
 /// value i being `d * sc[i / 16] * (q[i] - 32)`.
 ///
-/// The ggml_q6_k layout (as `quant::kquants` reads it): in half h, element `128 h + l`
+/// The Q6_K layout (as `quant::kquants` reads it): in half h, element `128 h + l`
 /// is `ql[64 h + l] & 0xF | (qh[32 h + l] & 3) << 4`, `+ 32` the same from `ql[64 h + l + 32]` with `qh`
 /// bits 2 and 3, `+ 64` the high nibble of `ql[64 h + l]` with bits 4 and 5, `+ 96` the high nibble of
 /// `ql[64 h + l + 32]` with bits 6 and 7; scales `i8` at 192, `d` at 208.
@@ -478,6 +505,7 @@ mod x86 {
                 | DTypeId::GgmlQ6K
                 | DTypeId::GgmlIq4Nl
                 | DTypeId::GgmlMxfp4
+                | DTypeId::GgmlNvfp4
         )
     }
 
@@ -561,6 +589,7 @@ mod x86 {
                     DTypeId::GgmlQ8_0 => one_legacy::<34, 0>(group, input),
                     DTypeId::GgmlIq4Nl => one_table::<false>(group, input),
                     DTypeId::GgmlMxfp4 => one_table::<true>(group, input),
+                    DTypeId::GgmlNvfp4 => one_nvfp4(group, input),
                     DTypeId::GgmlQ4K => one_k4::<false>(group, input),
                     DTypeId::GgmlQ5K => one_k4::<true>(group, input),
                     DTypeId::GgmlQ6K => one_q6(group, input),
@@ -620,6 +649,7 @@ mod x86 {
             DTypeId::GgmlQ5_0 => legacy::<T, 4, 16, false>(g, input, t0),
             // The table formats' values are signed bytes, as Q8_0's are.
             DTypeId::GgmlQ8_0 | DTypeId::GgmlIq4Nl | DTypeId::GgmlMxfp4 => legacy::<T, 1, 0, true>(g, input, t0),
+            DTypeId::GgmlNvfp4 => nvfp4::<T>(g, input, t0),
             DTypeId::GgmlQ4K => k4::<T, 8>(g, input, t0),
             DTypeId::GgmlQ5K => k4::<T, 4>(g, input, t0),
             DTypeId::GgmlQ6K => scaled16::<T, 2, 5, false, false>(g, input, t0),
@@ -710,6 +740,109 @@ mod x86 {
                 let s = _mm256_mul_ps(g.d[b], _mm256_set1_ps(da[b]));
                 y[i] = _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(sum), y[i]);
             }
+        }
+        y
+    }
+
+    /// NVFP4: per packed block of 32, two sub-blocks of 16, each row's integer sum of each (the decoded codes' first
+    /// four steps of four values, then the last four: a row's lane holds its values in order), then
+    /// `y = fma(dw * da, I, y)` for the first sub-block and then the second, with each sub-block's scales.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,fma")]
+    fn nvfp4<const T: usize>(g: &Group, input: &PackedRows, t0: usize) -> [__m256; T] {
+        let mut rows: [(&[i8], &[f32], &[i16]); T] = [(&[], &[], &[]); T];
+        for (i, row) in rows.iter_mut().enumerate() {
+            *row = input.row(t0 + i);
+        }
+        let ones = _mm256_set1_epi16(1);
+        let mut y = [_mm256_setzero_ps(); T];
+        for b in 0..input.cols() / 32 {
+            let codes: &[__m256i; 8] = g.codes[8 * b..8 * b + 8].try_into().expect("8 registers");
+            let mut a: [&[i8; 32]; T] = [&[0; 32]; T];
+            for i in 0..T {
+                a[i] = run(rows[i].0, 32 * b);
+            }
+            for (half, part) in codes.as_chunks::<4>().0.iter().enumerate() {
+                let mut sums = [_mm256_setzero_si256(); T];
+                for (j, &w) in part.iter().enumerate() {
+                    let aw = _mm256_abs_epi8(w);
+                    for i in 0..T {
+                        let p = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(spread(a[i], 16 * half + 4 * j), w));
+                        sums[i] = _mm256_add_epi32(sums[i], _mm256_madd_epi16(p, ones));
+                    }
+                }
+                for i in 0..T {
+                    let s = _mm256_mul_ps(g.d[2 * b + half], _mm256_set1_ps(rows[i].1[b]));
+                    y[i] = _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(sums[i]), y[i]);
+                }
+            }
+        }
+        y
+    }
+
+    /// The 32 codes of run `half` of an NVFP4 block (values 32 half .. 32 half + 32, its sub-blocks 2 half and
+    /// 2 half + 1), a code a byte in value order: each sub-block's eight bytes give its values 0..8 from their low
+    /// nibbles and 8..16 from their high ones (`quant::codes::nvfp4_block`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn nvfp4_codes(blk: &[u8], half: usize) -> __m256i {
+        let bytes: &[u8; 16] = blk[4 + 16 * half..20 + 16 * half].try_into().expect("16 bytes");
+        // SAFETY: `bytes` is 16 readable bytes; the load needs no alignment.
+        let x = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+        let low = _mm_set1_epi8(0x0F);
+        let (lo, hi) = (_mm_and_si128(x, low), _mm_and_si128(_mm_srli_epi16::<4>(x), low));
+        _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi))
+    }
+
+    /// The eight rows' scales of sub-block `s` of an NVFP4 block: `quant::small::ue4m3_half` of each row's byte,
+    /// in a register. With e the byte's bits 3..6 and m its bits 0..2: m * 2^-10 when e is 0, else
+    /// (8 + m) * 2^(e - 11), the power of two built from its bits; 0 for the bytes 0 and 0x7F. Each step is exact,
+    /// so these are `ue4m3_half`'s bits.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn nvfp4_scales(blk: [&[u8]; ROWS], s: usize) -> __m256 {
+        let bytes = rows8!(|r| i32::from(blk[r][s]));
+        // SAFETY: `bytes` is 8 readable i32; the load needs no alignment.
+        let x = unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) };
+        let e = _mm256_and_si256(_mm256_srli_epi32::<3>(x), _mm256_set1_epi32(15));
+        let m = _mm256_and_si256(x, _mm256_set1_epi32(7));
+        let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(e, _mm256_set1_epi32(116))));
+        let normal = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(m, _mm256_set1_epi32(8))), power);
+        let small = _mm256_mul_ps(_mm256_cvtepi32_ps(m), _mm256_set1_ps(1.0 / 1024.0));
+        let value = _mm256_blendv_ps(normal, small, _mm256_castsi256_ps(_mm256_cmpeq_epi32(e, _mm256_setzero_si256())));
+        let none = _mm256_castsi256_ps(_mm256_cmpeq_epi32(x, _mm256_set1_epi32(0x7F)));
+        _mm256_andnot_ps(none, value)
+    }
+
+    /// One token with eight rows of NVFP4: per packed block of 32, each row's 32 values looked up from its codes in
+    /// a register and multiplied with the packed block; the first 16 products' sum is in the low half of the
+    /// register and the last 16's in the high half, so two rounds of horizontal adds give each row's two sums in
+    /// lanes of their own; then `y = fma(dw * da, I, y)` for the first sub-block and then the second.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn one_nvfp4(rows: [&[u8]; ROWS], input: &PackedRows) -> __m256 {
+        use crate::generated::ggml_tables::KVALUES_FP4;
+        let (a, da, _) = input.row(0);
+        let ones = _mm256_set1_epi16(1);
+        let mut y = _mm256_setzero_ps();
+        for b in 0..input.cols() / 32 {
+            let blk: [&[u8]; ROWS] = rows8!(|r| &rows[r][(b / 2) * 36..(b / 2 + 1) * 36]);
+            let half = b % 2;
+            let a = run(a, 32 * b);
+            // SAFETY: `a` is 32 readable bytes; the load needs no alignment.
+            let a = unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+            let p = rows8!(|r| {
+                let w = table_values(&KVALUES_FP4, nvfp4_codes(blk[r], half));
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w)), ones)
+            });
+            // [first 16 of rows 0..4 | last 16 of rows 0..4], the same for rows 4..8.
+            let q0 = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+            let q1 = _mm256_hadd_epi32(_mm256_hadd_epi32(p[4], p[5]), _mm256_hadd_epi32(p[6], p[7]));
+            let first = _mm256_permute2x128_si256::<0x20>(q0, q1);
+            let second = _mm256_permute2x128_si256::<0x31>(q0, q1);
+            let da = _mm256_set1_ps(da[b]);
+            y = _mm256_fmadd_ps(_mm256_mul_ps(nvfp4_scales(blk, 2 * half), da), _mm256_cvtepi32_ps(first), y);
+            y = _mm256_fmadd_ps(_mm256_mul_ps(nvfp4_scales(blk, 2 * half + 1), da), _mm256_cvtepi32_ps(second), y);
         }
         y
     }
@@ -1272,6 +1405,16 @@ mod x86 {
                         self.codes.extend(transpose(rows8!(|r| table_values(table, nibbles(blk[r], at)))));
                         self.d.push(lanes_ps(rows8!(|r| crate::quant::small::e8m0_half(blk[r][0]))));
                     }
+                    DTypeId::GgmlNvfp4 => {
+                        use crate::generated::ggml_tables::KVALUES_FP4;
+                        // Two runs of 32 values, each with the scales of its two sub-blocks.
+                        for half in 0..2 {
+                            self.codes
+                                .extend(transpose(rows8!(|r| table_values(&KVALUES_FP4, nvfp4_codes(blk[r], half)))));
+                            self.d.push(nvfp4_scales(blk, 2 * half));
+                            self.d.push(nvfp4_scales(blk, 2 * half + 1));
+                        }
+                    }
                     DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => {
                         let five = dtype == DTypeId::GgmlQ5K;
                         let qs = if five { 48 } else { 16 };
@@ -1428,14 +1571,19 @@ mod tests {
 
     /// `rows` random rows of `cols` values of `dtype`: random bytes with finite, modest block scales.
     fn random_rows(dtype: DTypeId, rows: usize, cols: usize, rng: &mut Lcg) -> Vec<u8> {
-        let per_block = kernel_packing(dtype).unwrap().block();
-        let blocks = rows * cols / per_block;
+        let blocks = rows * cols / block_values(dtype);
         let mut bytes: Vec<u8> = (0..blocks * block_bytes(dtype)).map(|_| rng.next() as u8).collect();
         let half = |v: f32| crate::dtype::f32_to_f16_bits(v).to_le_bytes();
         for blk in bytes.chunks_exact_mut(block_bytes(dtype)) {
             if dtype == DTypeId::GgmlMxfp4 {
                 // The E8M0 scale byte: 2^(e - 128), near 2^-8 here.
                 blk[0] = 116 + (rng.next() % 8) as u8;
+                continue;
+            }
+            if dtype == DTypeId::GgmlNvfp4 {
+                // The four UE4M3 scale bytes: any byte. Each is a finite scale of at most 240, so the random bytes
+                // already meet the subnormal codes, the two that give 0 (0 and 0x7F) and the top bit the format
+                // ignores, which the vector kernels handle apart.
                 continue;
             }
             if dtype == DTypeId::GgmlIq1M {
@@ -1461,7 +1609,7 @@ mod tests {
         bytes
     }
 
-    const FORMATS: [DTypeId; 20] = [
+    const FORMATS: [DTypeId; 21] = [
         DTypeId::GgmlQ4_0,
         DTypeId::GgmlQ5_0,
         DTypeId::GgmlQ8_0,
@@ -1469,6 +1617,7 @@ mod tests {
         DTypeId::GgmlQ5K,
         DTypeId::GgmlQ6K,
         DTypeId::GgmlMxfp4,
+        DTypeId::GgmlNvfp4,
         DTypeId::GgmlQ3K,
         DTypeId::GgmlIq4Nl,
         DTypeId::GgmlIq4Xs,
@@ -1485,12 +1634,12 @@ mod tests {
     ];
 
     /// The integer decoders give back the reference dequantiser's values (`quant`), bit for bit, computed
-    /// as the reference computes them: so the bit layouts here are those of ggml's C code.
+    /// as the reference computes them: so the bit layouts here are the formats' own.
     #[test]
     fn the_integer_decoders_read_the_reference_values() {
         let mut rng = Lcg(7);
         for dtype in FORMATS {
-            let cols = kernel_packing(dtype).unwrap().block();
+            let cols = block_values(dtype);
             let bytes = random_rows(dtype, 1, cols, &mut rng);
             let mut want = Vec::new();
             crate::quant::dequantize_into(dtype, &bytes, &mut want).unwrap();
@@ -1498,6 +1647,10 @@ mod tests {
                 DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlMxfp4 | DTypeId::GgmlIq4Nl => {
                     let (d, w) = legacy_block(dtype, &bytes);
                     w.iter().map(|&w| w as f32 * d).collect()
+                }
+                DTypeId::GgmlNvfp4 => {
+                    let (d, w) = crate::quant::codes::nvfp4_block(&bytes);
+                    (0..64).map(|i| f32::from(w[i]) * d[i / 16]).collect()
                 }
                 DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => {
                     let (d, dmin, sc, m, q) = k4_block(dtype, &bytes);

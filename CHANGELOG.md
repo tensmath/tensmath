@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.2
+
+- NVFP4 in the fast mode's integer products: per sub-block of 16 the exact sum of the values' table entries times
+  the packed activations, then `y = fma(scale * da, I, y)`, as for the other formats of 4-bit values in a table.
+  It was the decoded weights times the decoded packed activations, the same terms in another order, so NVFP4's
+  fast results move in their last bits; integer sums also make way for GPU kernels that give the same bits.
+- AVX2 and NEON kernels for those products (NEON's 8-bit matrix instruction for several tokens where the CPU has
+  it): two to three times the speed of the decoded way, one token and many.
+
 ## 0.1.1
 
 - `dtype::to_f32_into`: decoding into a slice the caller has, with `to_f32`'s values and speed, so that threads

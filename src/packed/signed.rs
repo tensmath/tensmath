@@ -1,7 +1,7 @@
 //! The fast mode's products of the formats decoded through `quant::codes` to signed bytes, where no kernel of
 //! `super::x86` or `super::arm` takes the product: one token with Q2_K, Q3_K, IQ4_XS, the IQ1, IQ2 and IQ3 formats,
-//! TQ1_0 and TQ2_0 (several tokens go to those kernels where the CPU has them), and every product with these and
-//! with IQ4_NL and MXFP4 on a CPU that has none of them.
+//! TQ1_0 and TQ2_0 (several tokens go to those kernels where the CPU has them), every product with these and with
+//! IQ4_NL and MXFP4 on a CPU that has none of them, and every product with NVFP4.
 //!
 //! ```text
 //!   one token, AVX2 or NEON with SDOT ([`one_token`]):
@@ -32,13 +32,18 @@
 
 use super::{PackedRows, block_bytes};
 use crate::dtype::DTypeId;
-use crate::quant::codes::{Q2Block, Signed16, iq4nl_block, mxfp4_block, q2_block, signed16, signed16_decoder};
+use crate::quant::codes::{
+    Q2Block, Signed16, iq4nl_block, mxfp4_block, nvfp4_block, q2_block, signed16, signed16_decoder,
+};
 
 /// How a format's blocks are multiplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// Blocks of 32 values with one float scale: `I = sum w*a`, `y = fma(d * da, I, y)` (IQ4_NL, MXFP4).
     Blocks32,
+    /// Sub-blocks of 16 values with a float scale each, four to a stored block of 64 and two to a packed block of
+    /// 32: `I = sum w*a` per sub-block, `y = fma(d * da, I, y)` with the packed block's `da` (NVFP4).
+    Blocks16,
     /// Blocks of 256 values in 16 sub-blocks of 16 with integer scales: `I = sum sc * sum w*a`,
     /// `y = fma(d * da, I, y)` (Q3_K, IQ4_XS, IQ1, IQ2, IQ3, TQ).
     Scaled16,
@@ -51,6 +56,7 @@ enum Kind {
 fn kind(dtype: DTypeId) -> Option<Kind> {
     match dtype {
         DTypeId::GgmlIq4Nl | DTypeId::GgmlMxfp4 => Some(Kind::Blocks32),
+        DTypeId::GgmlNvfp4 => Some(Kind::Blocks16),
         DTypeId::GgmlQ2K => Some(Kind::Q2K),
         _ if signed16_decoder(dtype).is_some() => Some(Kind::Scaled16),
         _ => None,
@@ -72,21 +78,23 @@ pub(super) fn covers(dtype: DTypeId) -> bool {
 #[allow(unused_variables)]
 pub(super) fn one_token(dtype: DTypeId, bytes: &[u8], row_bytes: usize, input: &PackedRows, out: &mut [f32]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if input.n() == 1 && kind(dtype).is_some_and(|kind| kind != Kind::Blocks32) && super::x86::available() {
+    if input.n() == 1 && kind(dtype).is_some_and(sub_blocks) && super::x86::available() {
         // SAFETY: the CPU has AVX2 and FMA (just checked).
         unsafe { x86::one_token(dtype, bytes, row_bytes, input, out) };
         return true;
     }
     #[cfg(target_arch = "aarch64")]
-    if input.n() == 1
-        && kind(dtype).is_some_and(|kind| kind != Kind::Blocks32)
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
+    if input.n() == 1 && kind(dtype).is_some_and(sub_blocks) && std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: the CPU has NEON and the dot-product instructions (just checked; the second implies the first).
         unsafe { arm::one_token(dtype, bytes, row_bytes, input, out) };
         return true;
     }
     false
+}
+
+/// Whether a kind has 256-value blocks of sub-blocks with integer scales (the kinds of the one-token kernels).
+fn sub_blocks(kind: Kind) -> bool {
+    matches!(kind, Kind::Scaled16 | Kind::Q2K)
 }
 
 /// One weight row, decoded: what every token of a product reads.
@@ -99,7 +107,7 @@ pub(super) struct Row {
     /// For the kinds with sub-blocks: each sub-block's integer scale, four times over, so that a register of four
     /// 32-bit sums of four products is multiplied by four integers read from here.
     sc: Vec<i32>,
-    /// Each block's float scale.
+    /// Each block's float scale (each sub-block's, for [`Kind::Blocks16`]).
     d: Vec<f32>,
     /// Q2_K: each sub-block's minimum, and each block's `dmin`.
     m: Vec<i32>,
@@ -122,8 +130,8 @@ impl Row {
         let (unit, block) = (block_bytes(self.dtype), self.block());
         let blocks = row.len() / unit;
         self.w.resize(blocks * block, 0);
-        self.d.resize(blocks, 0.0);
-        if self.kind != Kind::Blocks32 {
+        self.d.resize(if self.kind == Kind::Blocks16 { 4 * blocks } else { blocks }, 0.0);
+        if sub_blocks(self.kind) {
             self.sc.resize(blocks * 64, 0);
         }
         if self.kind == Kind::Q2K {
@@ -136,6 +144,12 @@ impl Row {
                 Kind::Blocks32 => {
                     let (d, w) = if self.dtype == DTypeId::GgmlMxfp4 { mxfp4_block(bytes) } else { iq4nl_block(bytes) };
                     self.d[b] = d;
+                    out.copy_from_slice(&w);
+                    continue;
+                }
+                Kind::Blocks16 => {
+                    let (d, w) = nvfp4_block(bytes);
+                    self.d[4 * b..4 * b + 4].copy_from_slice(&d);
                     out.copy_from_slice(&w);
                     continue;
                 }
@@ -179,9 +193,13 @@ impl Row {
         }
     }
 
-    /// The values of a block of the packing: 32, or 256.
+    /// The values of a stored block: 32, 64 (NVFP4) or 256.
     fn block(&self) -> usize {
-        if self.kind == Kind::Blocks32 { 32 } else { 256 }
+        match self.kind {
+            Kind::Blocks32 => 32,
+            Kind::Blocks16 => 64,
+            Kind::Scaled16 | Kind::Q2K => 256,
+        }
     }
 
     /// The fast product with packed row `t`, token by token: the definition's loop over the blocks, with the
@@ -189,14 +207,24 @@ impl Row {
     #[inline(always)]
     fn product(&self, input: &PackedRows, t: usize, sum: impl Fn(&[i8], &[i8], &[i32]) -> i32) -> f32 {
         let (a, da, sums) = input.row(t);
-        let block = self.block();
         let mut y = 0.0f32;
+        if self.kind == Kind::Blocks16 {
+            // A scale for each 16 values, two of them in each packed block of 32.
+            for (s, &d) in self.d.iter().enumerate() {
+                let span = 16 * s..16 * s + 16;
+                let i = sum(&self.w[span.clone()], &a[span], &[]);
+                y = (d * da[s / 2]).mul_add(i as f32, y);
+            }
+            return y;
+        }
+        let block = self.block();
         for (b, (&d, &da)) in self.d.iter().zip(da).enumerate() {
             let span = block * b..block * (b + 1);
             let sc = if self.kind == Kind::Blocks32 { &[][..] } else { &self.sc[span.start / 4..span.end / 4] };
             let i = sum(&self.w[span.clone()], &a[span], sc);
             y = match self.kind {
                 Kind::Blocks32 | Kind::Scaled16 => (d * da).mul_add(i as f32, y),
+                Kind::Blocks16 => unreachable!("taken above"),
                 Kind::Q2K => {
                     // The packed row's 16 sums of 16 values come first of its sums of a block.
                     let sums16 = &sums[PackedRows::SUMS_Q8K * b..PackedRows::SUMS_Q8K * b + 16];

@@ -1,15 +1,17 @@
-//! # The original ggml formats: 32-element blocks
+//! # The legacy formats: 32-element blocks
 //!
 //! Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q8_1. Each block holds 32 elements with one scale `d`, and the
 //! `_1` variants also hold an offset `m` (so a value is `q * d + m` rather than `q * d`).
 //!
-//! Each type's block struct and its dequantisation, as ggml defines them. Each function below transcribes ggml's
-//! dequantiser; the definition is written out in its doc comment.
+//! Each type's block struct and its dequantisation, as the format defines them. Each function below transcribes the
+//! format's reference dequantiser; the definition is written out in its doc comment.
 //!
 //! ## Nibble order
 //!
 //! In the 4-bit formats each byte holds two values. The **low** nibble of byte `j` is element `j`, and
 //! the **high** nibble is element `j + 16`. Elements are not interleaved pairwise.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-common.h (the block structs), ggml/src/ggml-quants.c dequantize_row_*
 
 use super::{f16_at, i8_at, u32_at};
 
@@ -91,9 +93,9 @@ pub fn dequant_q8_0(b: &[u8], y: &mut [f32]) {
 }
 
 /// Q8_1: 36 bytes, `f16 d; f16 s; i8 qs[32]`, where `s = d * sum(qs)` is a precomputed sum used by
-/// ggml's dot products and not needed to dequantise. Element = `qs[j] * d`.
+/// dot products and not needed to dequantise. Element = `qs[j] * d`.
 ///
-/// Q8_1 is an intermediate format for activations: its layout here is derived from ggml's `block_q8_1` and its
+/// Q8_1 is an intermediate format for activations: its layout here is derived from the reference `block_q8_1` and its
 /// quantiser, as nothing documents it on its own. It should never appear in a model file;
 /// the GGUF reader warns if it does.
 pub fn dequant_q8_1(b: &[u8], y: &mut [f32]) {
@@ -106,7 +108,7 @@ pub fn dequant_q8_1(b: &[u8], y: &mut [f32]) {
 /// Quantises 32 f32 values to one Q8_0 block (34 bytes). The inverse of [`dequant_q8_0`], up to
 /// rounding.
 ///
-/// ggml's reference quantiser `quantize_row_q8_0_ref`, which a writer of Q8_0 follows:
+/// The reference quantiser, which a writer of Q8_0 follows:
 ///
 /// ```text
 ///   amax  = max |x|
@@ -116,12 +118,13 @@ pub fn dequant_q8_1(b: &[u8], y: &mut [f32]) {
 ///   store d as f16 (round to nearest even), then qs
 /// ```
 ///
-/// Two details matter for getting llama.cpp's exact bytes. The value rounded is the f32 product
+/// Two details matter for getting the reference's exact bytes. The value rounded is the f32 product
 /// `x[j] * id`, already rounded to f32, not the exact real product. And the rounding is C's `roundf`
 /// (Rust's [`f32::round`]), not `floor(v + 0.5)`, which gives 1 for 0.49999997, and not round-half-even,
 /// which gives 2 for 2.5. `test-vectors/rounding.json` has a block that tells the three apart.
 ///
 /// `packing` uses this to quantise activations for Q8_0 dot products; it does not write model files.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_0_ref
 pub fn quantize_q8_0(x: &[f32; 32]) -> [u8; 34] {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let d = amax / 127.0;

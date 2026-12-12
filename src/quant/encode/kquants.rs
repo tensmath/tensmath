@@ -5,7 +5,9 @@
 //! scales as stored, so that the levels fit what a reader will decode. A sub-block whose stored scale is 0 keeps the
 //! levels of its search.
 //!
-//! ggml's reference quantisers for Q2_K to Q6_K (`quantize_row_q2_K_ref` to `quantize_row_q6_K_ref`).
+//! The reference quantisers for Q2_K to Q6_K.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q2_K_ref to quantize_row_q6_K_ref
 
 use super::search::{F01, GROUP_MAX_EPS, Loss, Qkx2, make_q3_quants, make_qkx2_quants, make_qx_quants};
 use super::{clamp, f16round, nearest_int, pack_f16};
@@ -27,7 +29,7 @@ fn two_bit_levels(levels: &[i32; 256]) -> [u8; 64] {
 /// Q2_K, 256 values to 84 bytes: sixteen sub-blocks of 16, each `make_qkx2_quants(16, 3)` with weights |x|, a minimum
 /// and absolute error; 4-bit scales and minimums (low and high nibble of `scales[j]`) as fractions of the largest.
 ///
-/// ggml's reference quantiser for Q2_K.
+/// The reference quantiser for Q2_K.
 pub fn q2_k(x: &[f32; 256]) -> [u8; 84] {
     let search = Qkx2 { nmax: 3, rmin: -0.5, rdelta: F01, nstep: 15, loss: Loss::Absolute };
     let (mut sc, mut mins) = ([0.0f32; 16], [0.0f32; 16]);
@@ -84,7 +86,7 @@ pub fn q2_k(x: &[f32; 256]) -> [u8; 84] {
 /// fractions of the one of largest magnitude (low nibbles in `scales[0..8]`, the high two bits in `scales[8..12]`);
 /// the levels' bit 2 in `hmask`, their low two bits in `qs`.
 ///
-/// ggml's reference quantiser for Q3_K.
+/// The reference quantiser for Q3_K.
 pub fn q3_k(x: &[f32; 256]) -> [u8; 110] {
     let mut sc = [0.0f32; 16];
     let mut levels = [0i32; 256];
@@ -197,7 +199,7 @@ fn scales_and_mins(x: &[f32; 256], search: &Qkx2) -> (f32, f32, [u8; 12], [i32; 
 /// Q4_K, 256 values to 144 bytes: `scales_and_mins` with levels 0..15 (rmin -1, 20 steps); element j + l of each 64
 /// in the low nibble of byte l, j + l + 32 in the high one.
 ///
-/// ggml's reference quantiser for Q4_K.
+/// The reference quantiser for Q4_K.
 pub fn q4_k(x: &[f32; 256]) -> [u8; 144] {
     let search = Qkx2 { nmax: 15, rmin: -1.0, rdelta: F01, nstep: 20, loss: Loss::Squared };
     let (d, dmin, sb, levels) = scales_and_mins(x, &search);
@@ -216,7 +218,7 @@ pub fn q4_k(x: &[f32; 256]) -> [u8; 144] {
 /// Q5_K, 256 values to 176 bytes: `scales_and_mins` with levels 0..31 (rmin -0.5, 15 steps); bit 4 of element n + j
 /// of each 64 (the t-th) to bit 2 t of `qh[j]` and of n + j + 32 to bit 2 t + 1, the low nibbles as for Q4_K.
 ///
-/// ggml's reference quantiser for Q5_K.
+/// The reference quantiser for Q5_K.
 pub fn q5_k(x: &[f32; 256]) -> [u8; 176] {
     let search = Qkx2 { nmax: 31, rmin: -0.5, rdelta: F01, nstep: 15, loss: Loss::Squared };
     let (d, dmin, sb, levels) = scales_and_mins(x, &search);
@@ -246,7 +248,7 @@ pub fn q5_k(x: &[f32; 256]) -> [u8; 176] {
 /// bytes); for each 128, elements l, l + 32, l + 64 and l + 96 have their low nibbles in `ql[l]` (l and l + 64) and
 /// `ql[l + 32]` (l + 32 and l + 96), their high two bits in `qh[l]`.
 ///
-/// ggml's reference quantiser for Q6_K.
+/// The reference quantiser for Q6_K.
 pub fn q6_k(x: &[f32; 256]) -> [u8; 210] {
     let mut sc = [0.0f32; 16];
     let mut levels = [0i32; 256];

@@ -10,11 +10,13 @@
 //!   element         = sub-block scale * q  -  dmin * (small integer min)
 //! ```
 //!
-//! The name "K" comes from llama.cpp's `QK_K = 256` super-block size.
+//! The name "K" comes from the super-block size constant, `QK_K = 256`.
 //!
-//! Each type's block struct and its dequantisation, transcribed from ggml (`ggml-common.h`, `ggml-quants.c`) with
-//! ggml's variable names. Watch for the layout traps: Q2_K, Q3_K and Q6_K put `d` at the **end** of the block, not
+//! Each type's block struct and its dequantisation, transcribed from the formats' reference C code with its
+//! variable names. Watch for the layout traps: Q2_K, Q3_K and Q6_K put `d` at the **end** of the block, not
 //! the start.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-common.h (the block structs), ggml/src/ggml-quants.c dequantize_row_*
 
 use super::{f16_at, f32_at, i8_at, u32_at};
 
@@ -62,7 +64,7 @@ pub fn dequant_q2_k(b: &[u8], y: &mut [f32]) {
 /// 16 sub-blocks of 16 elements. Each element is 3 bits: 2 low bits in `qs` (as in Q2_K) and a high
 /// bit in `hmask`. A **clear** high bit subtracts 4. The 16 sub-block scales are 6-bit signed values
 /// (stored with a bias of 32) packed into 12 bytes; the bit shuffling below unpacks them into 16 bytes,
-/// exactly as ggml's `dequantize_row_q3_K` does with its `aux` words.
+/// exactly as the reference `dequantize_row_q3_K` does with its `aux` words.
 pub fn dequant_q3_k(b: &[u8], y: &mut [f32]) {
     let hm = &b[0..32];
     let qs = &b[32..96];
@@ -225,7 +227,7 @@ pub fn dequant_q6_k(b: &[u8], y: &mut [f32]) {
 
 /// Q8_K: 292 bytes, `f32 d; i8 qs[256]; i16 bsums[16]`. Element = `d * qs[j]`.
 ///
-/// Q8_K is ggml's intermediate format for activations in K-quant dot products. Note the f32 (not f16)
+/// Q8_K is an intermediate format for activations in K-quant dot products. Note the f32 (not f16)
 /// scale. `bsums` are precomputed sums for those dot products and are not needed to dequantise.
 pub fn dequant_q8_k(b: &[u8], y: &mut [f32]) {
     let d = f32_at(b, 0);

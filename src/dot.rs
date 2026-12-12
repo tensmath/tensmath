@@ -37,7 +37,7 @@
 //! demand it. The alternative, the fastest summation order on each CPU, was rejected: logits would
 //! then differ between machines in their last bits, and so occasionally would a sampled token. With
 //! one definition, a result can be reproduced on any machine, and the check that a Hugging Face
-//! directory gives bit-identical logits to the file llama.cpp's converter writes keeps its force.
+//! directory gives bit-identical logits to the GGUF file converted from it keeps its force.
 //!
 //! ## Three at once
 //!

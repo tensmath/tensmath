@@ -1,9 +1,8 @@
 //! # Packing activations into 8-bit blocks (the fast mode)
 //!
-//! The exact mode multiplies float32 activations by the dequantised weights. Its fast
-//! mode does what llama.cpp's CPU backend does instead: before a product with quantised
-//! weights, each row of activations is packed into blocks of 8-bit integers with one scale per block,
-//! and the product sums integer products block by block. The weights decide the packing:
+//! The exact mode multiplies float32 activations by the dequantised weights. The fast mode does this instead:
+//! before a product with quantised weights, each row of activations is packed into blocks of 8-bit integers with
+//! one scale per block, and the product sums integer products block by block. The weights decide the packing:
 //!
 //! ```text
 //!   Q4_0, Q5_0, Q8_0 weights (and the other    ->  Q8_0: blocks of 32, an f16 scale     quantize_row_q8_0 ("ref")
@@ -15,20 +14,20 @@
 //!   Q4_1, Q5_1 weights                         ->  Q8_1, not implemented: the exact product
 //! ```
 //!
-//! This file transcribes ggml's packing of the activations, and keeps
-//! the packed rows of a product together with the block sums the products read ([`PackedRows`]). The
-//! products are [`crate::packed`]. A GPU kernel that packs activations must give these bytes (tenslib's CUDA
-//! kernels are tested against this file), and its products "sum integer products per block and scale by the
-//! weight's and the row's block scales in float32" as [`crate::packed`] does.
+//! This file packs the activations, and keeps the packed rows of a product together with the block sums the products
+//! read ([`PackedRows`]). The products are [`crate::packed`]. A GPU kernel that packs activations must give these bytes
+//! (tenslib's CUDA kernels are tested against this file), and its products "sum integer products per block and scale by
+//! the weight's and the row's block scales in float32" as [`crate::packed`] does.
 //!
-//! The packing is ggml's (`quantize_row_q8_0`, `quantize_row_q8_K` in ggml-cpu). For Q8_0 the "ref" variant
-//! (`quantize_row_q8_0_ref`: multiply by 1 / d, round half away from zero) is the one transcribed, on every
-//! device; llama.cpp's AVX2 build multiplies by 127 / max and rounds half to even, so its packed bytes can
-//! differ in the last step on that machine.
+//! For Q8_0 the reference packing (multiply by 1 / d, round half away from zero) is the one used, on every device.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_0_ref, quantize_row_q8_K_ref (ggml-cpu's
+// quantize_row_q8_0 and quantize_row_q8_K). llama.cpp's AVX2 build multiplies by 127 / max and rounds half to even,
+// so its packed bytes can differ in the last step on that machine.
 
 use crate::dtype::DTypeId;
 
-/// How the activations are packed for a product with weights of one format (ggml-cpu's `vec_dot_type`).
+/// How the activations are packed for a product with weights of one format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Packing {
     /// Blocks of 32 with an f16 scale: for Q4_0, Q5_0, Q8_0 and the other 32-value formats.
@@ -49,12 +48,13 @@ impl Packing {
 
 /// The packing of the activations of a product with `dtype` weights, where it is Q8_0 or Q8_K.
 ///
-/// ggml-cpu's `type_traits_cpu[...].vec_dot_type`: "Q1_0", "Q2_0", "Q4_0",
+/// By the weights' format: "Q1_0", "Q2_0", "Q4_0",
 /// "Q5_0", "Q8_0", "MXFP4", "NVFP4", "IQ4_NL" give "Q8_0"; "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
 /// "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "TQ1_0", "TQ2_0" give
 /// "Q8_K". `None` for every other type: F32, F16 and F8_E4M3 pack nothing, BF16 rounds instead
 /// ([`round_bf16`]), Q4_1 and Q5_1 give Q8_1, which is not implemented here, and Q8_1 and Q8_K are
 /// packing types, never weights.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ggml-cpu.c type_traits_cpu[...].vec_dot_type
 pub fn vec_dot_packing(dtype: DTypeId) -> Option<Packing> {
     use DTypeId::*;
     match dtype {
@@ -65,8 +65,8 @@ pub fn vec_dot_packing(dtype: DTypeId) -> Option<Packing> {
     }
 }
 
-/// Each value rounded to bfloat16 and widened back: what llama.cpp's CPU backend does to the activations of a product
-/// with BF16 weights ("BF16 gives BF16").
+/// Each value rounded to bfloat16 and widened back: what the fast mode does to the activations of a product with
+/// BF16 weights (their packing is BF16 itself).
 ///
 /// On the float32 bits `b`: "if (b &
 /// 0x7FFFFFFF) > 0x7F800000: out.append((b >> 16) | 64) else: out.append(((b + 0x7FFF + ((b >> 16) & 1)) >>
@@ -110,13 +110,14 @@ fn round_half_away(x: f32) -> f32 {
 
 /// `quantize_row_q8_0` ("ref"): `x.len()` must be a multiple of 32.
 ///
-/// ggml's `quantize_row_q8_0_ref`, where each step is one float32 operation:
+/// The reference packing, where each step is one float32 operation:
 /// `amax = max(abs(v)); d = fl32(amax / 127.0); idv = fl32(1.0 / d) if d else 0.0;
 /// qs = [round_half_away(fl32(v * idv))]; out (f16round(d), qs)`.
 ///
 /// # Panics
 ///
 /// If `x.len()` is not a multiple of 32.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_0_ref
 pub fn quantize_row_q8_0(x: &[f32]) -> PackedQ8_0 {
     assert!(x.len().is_multiple_of(Q8_0_BLOCK), "Q8_0 packs whole blocks of 32");
     let blocks = x.len() / Q8_0_BLOCK;
@@ -134,13 +135,14 @@ pub fn quantize_row_q8_0(x: &[f32]) -> PackedQ8_0 {
 
 /// `quantize_row_q8_K`: `x.len()` must be a multiple of 256.
 ///
-/// ggml's `quantize_row_q8_K_ref`: the first element of largest magnitude `mx`
+/// The reference packing: the first element of largest magnitude `mx`
 /// (with its sign); with `amax == 0` a zero block; else `iscale = fl32(-127.0 / mx)`,
 /// `qs = [min(127, round_half_even(fl32(iscale * v)))]` and `d = fl32(1.0 / iscale)`, stored as f32.
 ///
 /// # Panics
 ///
 /// If `x.len()` is not a multiple of 256.
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_K_ref
 pub fn quantize_row_q8_k(x: &[f32]) -> PackedQ8K {
     assert!(x.len().is_multiple_of(Q8_K_BLOCK), "Q8_K packs whole blocks of 256");
     let blocks = x.len() / Q8_K_BLOCK;

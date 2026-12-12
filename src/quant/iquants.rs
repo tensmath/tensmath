@@ -1,8 +1,8 @@
 //! # IQ formats: lattice ("grid") quantisation
 //!
-//! The IQ formats (from llama.cpp's "importance quantisation" work) store groups of 4 or 8 elements
+//! The IQ formats ("importance quantisation") store groups of 4 or 8 elements
 //! as an **index into a table** of common value patterns (a *grid*), plus sign bits and scales. The
-//! grids are fixed tables in ggml (`ggml-common.h`), copied in [`crate::generated::ggml_tables`].
+//! grids are fixed tables of the formats, copied in [`crate::generated::ggml_tables`].
 //!
 //! Each grid entry is a u64 (8 values) or u32 (4 values) whose little-endian bytes are the values:
 //! `IQ2XXS_GRID[1] = 0x080808080808082b` means the values `[0x2b, 8, 8, 8, 8, 8, 8, 8]`. The IQ1 grid
@@ -15,7 +15,11 @@
 //! IQ4_NL and IQ4_XS are different: they use a fixed non-linear 16-entry codebook (`KVALUES_IQ4NL`)
 //! for 4-bit values, rather than a grid.
 //!
-//! Each type's block struct and its dequantisation, transcribed from ggml with ggml's variable names.
+//! Each type's block struct and its dequantisation, transcribed from the formats' reference C code with its
+//! variable names.
+
+// UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-common.h (the block structs and grids), ggml/src/ggml-quants.c
+// dequantize_row_*
 
 use super::{f16_at, grid4, grid8, sign, u16_at, u32_at};
 use crate::generated::ggml_tables::{

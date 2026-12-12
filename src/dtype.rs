@@ -1,7 +1,7 @@
 //! # The number formats, and converting them to f32
 //!
 //! Model weights come in many number formats: 32-bit floats, 16-bit floats (IEEE `float16` and
-//! Google's `bfloat16`), and the quantised block formats of ggml. [`DTypeId`] names each one, and its
+//! Google's `bfloat16`), and the quantised block formats of GGUF files. [`DTypeId`] names each one, and its
 //! [`info`](DTypeId::info) gives the format's kind, its size and, for a block format, how many values and bytes a
 //! block holds (the list and its facts are generated tables: [`crate::generated`]).
 //!
@@ -12,8 +12,8 @@
 //! The other way, [`from_f32`] writes the formats whose encoding is defined here: the floats down to FP8 E4M3, and
 //! Q8_0.
 //!
-//! A program that reads model files knows a tensor's format by the file's name for it: a GGUF type code, ggml's
-//! name, or a safetensors `dtype` string. [`DTypeId::from_ggml_type`], [`DTypeId::from_ggml_name`] and
+//! A program that reads model files knows a tensor's format by the file's name for it: a GGUF type code, the format's
+//! name in GGUF (`Q4_K`), or a safetensors `dtype` string. [`DTypeId::from_ggml_type`], [`DTypeId::from_ggml_name`] and
 //! [`DTypeId::from_safetensors`] give the format, and [`DTypeId::bytes_for`] the bytes its values take.
 //!
 //! ## The two 16-bit formats
@@ -47,7 +47,7 @@ pub enum DTypeKind {
     /// A pair of floats, real part first.
     Complex,
     /// A quantised *block* type: values are stored in fixed-size blocks that each hold a group of
-    /// elements together with the scales needed to decode them. ggml's Q4_K is an example.
+    /// elements together with the scales needed to decode them. GGUF's Q4_K is an example.
     Block,
 }
 
@@ -143,11 +143,12 @@ pub(crate) fn f8_e4m3_to_f32(x: u8) -> f32 {
 /// One f32 as OCP FP8 E4M3 (`float8_e4m3fn`), rounded to the nearest value, ties to even, and saturating: the
 /// inverse of [`small_float_to_f32`] for that format.
 ///
-/// As ggml's `ggml_fp32_to_f8_e4m3`: NaN is 0x7F; a zero keeps its sign;
+/// NaN is 0x7F; a zero keeps its sign;
 /// infinity and every magnitude of 448 or more is the largest value of its sign, 448 (0x7E, or 0xFE); a magnitude
 /// below 2^-6 is a multiple of 2^-9 (`rne(a * 512)`, which reaches 2^-6 itself at 8); any other is `(1 + m / 8) *
 /// 2^(e - 7)` with `m = rne((mantissa - 1) * 8)`, carried into the exponent at 8. The arithmetic is exact but for
 /// the one rounding of each value.
+// As ggml's ggml_fp32_to_f8_e4m3.
 pub fn f32_to_f8_e4m3(x: f32) -> u8 {
     let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
     let a = x.abs();
@@ -187,7 +188,7 @@ pub fn f32_to_f8_e4m3(x: f32) -> u8 {
 /// - `float32` and `float64`: exactly.
 /// - `float16` and `bfloat16`: the nearest value, ties to even; too large a value becomes an infinity.
 /// - `float8_e4m3fn`: the nearest value, ties to even, saturating at 448 ([`f32_to_f8_e4m3`]).
-/// - the block formats ggml's quantisers write without an importance matrix: as they write them, whole blocks
+/// - the block formats whose reference quantiser needs no importance matrix: whole blocks, as it writes them
 ///   ([`crate::quant::quantize_into`]).
 ///
 /// # Errors
@@ -281,34 +282,34 @@ fn packed_codes(bytes: &[u8], bits: usize) -> impl Iterator<Item = u8> + '_ {
     })
 }
 
-/// One type code of a GGUF file: ggml's code for a tensor's format.
+/// One type code of a GGUF file: the code for a tensor's format, with the format's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GgmlType {
     /// The code in a GGUF tensor-info entry.
     pub code: u32,
-    /// ggml's name for it, for example `"Q4_K"`.
+    /// The format's name in GGUF, for example `"Q4_K"`.
     pub name: &'static str,
     /// The format it names.
     pub dtype: DTypeId,
-    /// False for a code only the PrismML fork of llama.cpp writes: upstream gives
+    /// False for a code only the PrismML fork writes: GGUF gives
     /// it no meaning and may give the number another, so a reader should take it only from a file it knows to come
     /// from that fork.
     pub upstream: bool,
 }
 
 impl DTypeId {
-    /// The format a GGUF file's type code names, with ggml's name for it, or `None` for a code that names none (one
-    /// ggml has removed, or does not know). A file reader should look at [`GgmlType::upstream`].
+    /// The format a GGUF file's type code names, with its GGUF name, or `None` for a code that names none (one
+    /// GGUF has removed, or does not define). A file reader should look at [`GgmlType::upstream`].
     pub fn from_ggml_type(code: u32) -> Option<&'static GgmlType> {
         crate::generated::names::GGML_TYPES.iter().find(|t| t.code == code)
     }
 
-    /// The format ggml calls `name` (`"Q4_K"`, `"F16"`: the names of llama.cpp's tools and of file names).
+    /// The format GGUF calls `name` (`"Q4_K"`, `"F16"`: the names quantisation tools and file names use).
     pub fn from_ggml_name(name: &str) -> Option<&'static GgmlType> {
         crate::generated::names::GGML_TYPES.iter().find(|t| t.name == name)
     }
 
-    /// This format's type code in a GGUF file, with ggml's name, if GGUF can store it.
+    /// This format's type code in a GGUF file, with its GGUF name, if GGUF can store it.
     pub fn ggml_type(self) -> Option<&'static GgmlType> {
         crate::generated::names::GGML_TYPES.iter().find(|t| t.dtype == self)
     }
@@ -393,7 +394,7 @@ pub fn to_f32_into(dtype: DTypeId, bytes: &[u8], out: &mut [f32]) -> Result<()> 
 /// - the integers and `bool`: the nearest f32 (every integer of 16 bits and fewer is exact);
 /// - the packed formats (2-, 4- and 6-bit values in one stream of bits): every whole value in `bytes`, of which
 ///   the last may be padding ([`DTypeId::values_in`]);
-/// - every ggml block format, by [`crate::quant`].
+/// - every GGUF block format, by [`crate::quant`].
 ///
 /// # Errors
 ///

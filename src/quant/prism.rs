@@ -1,12 +1,12 @@
 //! # The PrismML fork's formats
 //!
-//! Four block formats that only PrismML's fork of llama.cpp writes (its Ternary-Bonsai files) and that upstream
-//! llama.cpp does not know: the codecs of Q2_0, TQ1_0 and Q1_0 with blocks of another size, and a 2-bit format with
+//! Four block formats that only PrismML's fork writes (its Ternary-Bonsai files) and that GGUF does not define:
+//! the codecs of Q2_0, TQ1_0 and Q1_0 with blocks of another size, and a 2-bit format with
 //! a minimum for the KV cache.
 //!
-//! PQ2_0, PTQ1_0, PQ1_0 and PQ2_0M as the PrismML fork of llama.cpp defines them, transcribed with its names.
+//! PQ2_0, PTQ1_0, PQ1_0 and PQ2_0M as the PrismML fork defines them, transcribed with its names.
 //!
-//! Which files hold these formats is a file reader's question, not this library's: upstream gives these type codes
+//! Which files hold these formats is a file reader's question, not this library's: GGUF gives these type codes
 //! no meaning and may give them another, so a reader takes them only from a file it knows to come from the fork. The arithmetic is defined whoever decides that, and is here for a reader that has decided.
 
 use super::f16_at;

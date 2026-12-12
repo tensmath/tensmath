@@ -12,18 +12,18 @@ each result.
 
 - **Every format decoded:** all 31 GGUF block formats, from Q4_0 to IQ1_M, MXFP4 and NVFP4, and every plain
   format a model file can hold (the floats from 64 bits down to FP8, FP6 and FP4, the integers, packed or not), to
-  float32, to exactly the values ggml and ml_dtypes give.
-- **Formats written:** float32 values to F16, BF16 and FP8 (E4M3), byte for byte what gguf-py and ml_dtypes
-  write, and to 21 of the block formats (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, the
-  ternary and FP4 ones, Q1_0 and Q2_0), byte for byte what llama-quantize writes without an importance matrix. The
-  four IQ formats that need one (IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M) are read only.
+  float32, to exactly the values each format defines.
+- **Formats written:** float32 values to F16, BF16 and FP8 (E4M3), rounded as each format defines, and to 21 of
+  the block formats (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, the ternary and FP4
+  ones, Q1_0 and Q2_0), byte for byte what the reference encoder writes without an importance matrix. The four IQ
+  formats that need one (IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M) are read only.
 - **The file formats' names:** a GGUF type code, its name (`Q4_K`) or a safetensors `dtype` string gives the
   format, and a format gives the bytes its values take.
 - **Products in a defined order:** a dot product, and matrix products of stored weight rows with rows of
   activations, whose float32 operations and their order are fixed. The result does not depend on the CPU or on the
   number of threads.
-- **Fast products:** activations packed to 8-bit blocks and multiplied with the stored weights as integers, as
-  llama.cpp does on the CPU, in an order fixed here so that every CPU still gives the same bits.
+- **Fast products:** activations packed to 8-bit blocks and multiplied with the stored weights as integers, in an
+  order fixed here so that every CPU still gives the same bits.
 - **A model's other operations:** RMS and layer normalisation, softmax, GELU and the gated activations, rotary
   positions, and `exp`, `tanh`, `cos`, `sin`, `ln` and powers that give the same bits on every CPU and operating
   system, where the C library's do not.
@@ -65,7 +65,7 @@ let exact = linear::products(&activations, 1, &stored, Precision::Exact, 0, 2)?;
 assert_eq!(exact, [dot::dot(&weights[..32], &activations), dot::dot(&weights[32..], &activations)]);
 assert_eq!(exact, [248.0, 264.0]);
 
-// The fast product is llama.cpp's: the activations rounded to 8 bits too, and integer sums. Close, not equal.
+// The fast product rounds the activations to 8 bits too, and sums integers. Close, not equal.
 let fast = linear::products(&activations, 1, &stored, Precision::Fast, 0, 2)?;
 assert!((fast[0] - exact[0]).abs() < 0.5);
 # Ok(())
@@ -79,7 +79,7 @@ assert!((fast[0] - exact[0]).abs() < 0.5);
 | `dtype` | the list of number formats (`DTypeId`) with their sizes and their names in GGUF and safetensors files; any stored format as f32 (`to_f32` onto a vector, `to_f32_into` into a slice), and f32 as the formats that can be written |
 | `quant` | the block formats decoded by their definitions, block by block (`dtype::to_f32` and `linear` use the AVX2 and NEON decoders behind them), and written (`quant::encode`) |
 | `dot` | the dot product, its three-row form and attention's weighted sum, each in one fixed order |
-| `packing`, `packed` | the fast products: activations packed to 8-bit blocks as llama.cpp packs them, and integer products with them |
+| `packing`, `packed` | the fast products: activations packed to 8-bit blocks with a scale each, and integer products with them |
 | `linear` | matrix products: weight rows as stored (`StoredRows`) times rows of activations, exactly or fast (`Precision`), tiled for the caches and spread over the thread pool |
 | `ops` | RMS and layer normalisation, GELU and the feed-forward activations, softmax, rotary positions |
 | `math` | `exp`, `tanh`, `sigmoid`, `cos` and `sin`, `ln` and powers, the same bits on every CPU and operating system (none is the C library's) |
@@ -101,20 +101,19 @@ Two kinds of product with quantised weights are defined, and the caller chooses 
   and multiplied with the stored weights as integers, so that a block costs one float32 step. It is several
   times faster than the exact product, and differs from it in the low bits.
 
-The fast product follows llama.cpp's CPU code wherever that affects the result: how the activations are packed,
-which integers are multiplied, and how each block is scaled. So its results are close to llama.cpp's own.
-The rest is this library's:
+What the fast product computes is fixed for each format: how the activations are packed, which integers are
+multiplied, and how each block is scaled. So is the rest:
 
-- **The order of the sums.** llama.cpp leaves the order in which a row's blocks are added to each kernel; here
-  they are added in order, on every CPU, so the fast product is defined bit for bit too.
+- **The order of the sums.** A row's blocks are added in order, on every CPU, so the fast product is defined bit
+  for bit too.
 - **How it is computed.** Decoding blocks in registers, eight weight rows at a time against four tokens, or for
   one token a block decoded and summed in one step: none of it changes a bit of the result.
-- **The formats with no integer kernel here.** NVFP4, Q1_0 and Q2_0 multiply the packed activations, decoded back,
-  with the decoded weights: the same terms, summed in another order. Q4_1 and Q5_1, whose packing (Q8_1) is not
+- **The formats with no integer kernel here.** Q1_0 and Q2_0 multiply the packed activations, decoded back, with the
+  decoded weights: the same terms, summed in another order. Q4_1 and Q5_1, whose packing (Q8_1) is not
   implemented, take the exact product.
 
-For F32 and F16 weights llama.cpp packs nothing, and for BF16 it rounds the activations to bfloat16: the fast
-product is then the exact one, of those activations.
+For F32 and F16 weights nothing is packed, and for BF16 the activations are rounded to bfloat16: the fast product
+is then the exact one, of those activations.
 
 ## What each format gets
 
@@ -126,7 +125,8 @@ operations applied to each activation between the products.
 | formats | decoding and exact products | fast products |
 |---|---|---|
 | F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4 | AVX2 and NEON, written by hand | AVX2 and NEON integer kernels (the floats: exact) |
-| Q4_1, Q5_1, Q8_1, Q8_K, NVFP4, F64 | AVX2 and NEON, written by hand | exact, but for NVFP4: packed activations with decoded weights |
+| NVFP4 | AVX2 and NEON, written by hand | AVX2 and NEON integer kernels, each sub-block of 16 summed apart |
+| Q4_1, Q5_1, Q8_1, Q8_K, F64 | AVX2 and NEON, written by hand | exact |
 | Q2_K, Q3_K, the other eight IQ formats, TQ1_0, TQ2_0 | the block's integers by loops the compiler vectorises (the IQ grids four groups to a register), their scaling in AVX2 and NEON registers | for several rows of activations the first row's kernels, over those integers; for one, AVX2 and NEON integer sums of each block as it is decoded |
 | Q1_0, Q2_0, the PrismML fork's four | as the row above | exact (the fork's), packed activations with decoded weights (Q1_0, Q2_0) |
 | the six 8-bit floats (E4M3, E5M2, E8M0 and the FNUZ variants) | each value from a table of the format's 256, into AVX2 and NEON registers | exact |
@@ -168,23 +168,21 @@ This library exists because of the open work of others, and uses code and ideas 
 [llama.cpp](https://github.com/ggml-org/llama.cpp), their maintainers and contributors, and of course everyone
 involved in producing the amazing open-weight models gifted to the community.
 
-The block formats, their lookup tables and the fast products come from ggml and llama.cpp, and tensmath is checked
-against them.
+## Compatibility
 
-## Where the definitions come from
-
-tensmath follows ggml and llama.cpp at commit f6d944f6d5d3: each definition is stated in the comments of its plain
+The block formats are those of GGUF files, with their lookup tables, as ggml and llama.cpp define them at commit
+f6d944f6d5d3, and the fast products follow the same code: each definition is stated in the comments of its plain
 reference function, and the code names the upstream source it transcribes. Where upstream leaves an order to the
 runtime, the choice made here is marked `DECISION` and explained.
 
 The list of formats and the lookup tables (`src/generated/`) are generated and committed; nothing but this
-repository is needed to build. `tests/dequant_oracle.rs` checks every decoder against gguf-py's
-results for random blocks, and `tests/ggml_quantize_oracle.rs` every encoder against the bytes ggml itself writes,
-built at that commit.
+repository is needed to build. `tests/dequant_oracle.rs` checks every decoder against the reference Python
+decoder's results for random blocks, and `tests/ggml_quantize_oracle.rs` every encoder against the bytes the
+reference encoder writes, built at that commit.
 
-At the time of writing there is one known difference from ggml: in its IQ3_S quantiser, after a block of 32 values
+At the time of writing there is one known difference: in the reference IQ3_S quantiser, after a block of 32 values
 that are all zero, the later groups of that 256 are written to the wrong places, so they decode wrongly. tensmath
-writes them where they are read. This has been reported to llama.cpp by somebody
+writes them where they are read. This has been reported upstream by somebody
 ([issue #32401](https://github.com/ggml-org/llama.cpp/issues/32401), with a fix waiting in
 [PR #32676](https://github.com/ggml-org/llama.cpp/pull/32676)), and once the fix is merged the two should give the
 same bytes again.
@@ -217,7 +215,7 @@ definitions bit for bit. Nothing here depends on them.
 
 ## Licence
 
-Copyright (c) 2026 goldnode and contributors.
+Copyright (c) 2026 Nick Reynolds (goldnode) and contributors.
 
 Licensed under either of
 

@@ -25,14 +25,14 @@ use crate::{packed, pool};
 /// - `Exact` (the default): the exact float32 product of the activations with the dequantised weights,
 ///   summed in the order [`mod@crate::dot`] defines. Every device gives the same bits, and the result
 ///   is within float32 rounding of the model's graph computed exactly.
-/// - `Fast`: llama.cpp's CPU arithmetic where it changes the result. Before a product with
+/// - `Fast`: integer arithmetic on packed activations. Before a product with
 ///   quantised weights the activations are packed into 8-bit blocks (`packing`), and the product sums integer
 ///   products per block; with BF16 weights they are rounded to bfloat16; F32 and F16 weights are multiplied
 ///   exactly. The packing moves each product by a fraction of a percent. The order of the per-block float
-///   steps, which llama.cpp leaves to each kernel, is fixed here (`packed`), so every CPU gives the same bits.
+///   steps is fixed here (`packed`), so every CPU gives the same bits.
 ///
-/// On the CPU the fast mode has integer products for every format of [`packed::kernel_packing`]; NVFP4, Q1_0
-/// and Q2_0 multiply the packed activations, decoded, with the decoded weights; Q4_1 and Q5_1, whose packing
+/// On the CPU the fast mode has integer products for every format of [`packed::kernel_packing`]; Q1_0 and Q2_0
+/// multiply the packed activations, decoded, with the decoded weights; Q4_1 and Q5_1, whose packing
 /// (Q8_1) is not implemented, are multiplied exactly ([`FastCpu`]). This library has no GPU code: the mode is
 /// defined here for a runtime that has both (tenslib's GPU kernels follow these definitions where they can).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,7 +40,7 @@ pub enum Precision {
     /// The exact product, the same bits on every device.
     #[default]
     Exact,
-    /// llama.cpp's packed 8-bit products: faster, results a little different.
+    /// Packed 8-bit products: faster, results a little different.
     Fast,
 }
 

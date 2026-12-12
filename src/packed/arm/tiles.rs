@@ -54,6 +54,9 @@ fn row_block(cols: usize) -> usize {
 enum Kind {
     /// Q4_0, Q5_0, Q8_0: blocks of 32, `y = fma(dw * da, I, y)`.
     Legacy,
+    /// NVFP4: blocks of 32 (two packed blocks to a stored one) in two sub-blocks of 16 with float scales,
+    /// `y = fma(dw * da, I, y)` for each.
+    Sixteens,
     /// Q4_K, Q5_K: blocks of 256 in 8 sub-blocks with scales and minimums.
     K4,
     /// Q2_K: blocks of 256 in 16 sub-blocks with scales and minimums.
@@ -68,6 +71,7 @@ impl Kind {
             DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => Kind::K4,
             DTypeId::GgmlQ2K => Kind::K2,
             DTypeId::GgmlQ6K => Kind::Q6,
+            DTypeId::GgmlNvfp4 => Kind::Sixteens,
             // The formats `quant::codes` decodes to 16 integer scales and 256 signed values: Q6_K's shape.
             other if crate::quant::codes::signed16_decoder(other).is_some() => Kind::Q6,
             _ => Kind::Legacy,
@@ -76,18 +80,19 @@ impl Kind {
 
     /// Values per block.
     fn block(self) -> usize {
-        if self == Kind::Legacy { 32 } else { 256 }
+        if matches!(self, Kind::Legacy | Kind::Sixteens) { 32 } else { 256 }
     }
 
-    /// Float32 values kept per block and pair of rows: `[dA, dA, dB, dB]`, then K4's `dmin` the same way.
+    /// Float32 values kept per block and pair of rows: `[dA, dA, dB, dB]`, then K4's `dmin` (or the second
+    /// sub-block's scales, for Sixteens) the same way.
     fn floats(self) -> usize {
-        if matches!(self, Kind::K4 | Kind::K2) { 8 } else { 4 }
+        if matches!(self, Kind::K4 | Kind::K2 | Kind::Sixteens) { 8 } else { 4 }
     }
 
     /// Sub-block scales per block (each kept as four integers, `[sA, sA, sB, sB]`).
     fn scales(self) -> usize {
         match self {
-            Kind::Legacy => 0,
+            Kind::Legacy | Kind::Sixteens => 0,
             Kind::K4 => 8,
             Kind::K2 | Kind::Q6 => 16,
         }
@@ -98,7 +103,7 @@ impl Kind {
         match self {
             Kind::K4 => 8,
             Kind::K2 => 16,
-            Kind::Legacy | Kind::Q6 => 0,
+            Kind::Legacy | Kind::Sixteens | Kind::Q6 => 0,
         }
     }
 }
@@ -231,6 +236,17 @@ impl Scratch {
                 continue;
             };
             for (b, blk) in row.chunks_exact(block_bytes(dtype)).enumerate() {
+                if kind == Kind::Sixteens {
+                    // A stored block of 64 is packed blocks 2 b and 2 b + 1, each with its two sub-blocks' scales.
+                    let (d, w) = crate::quant::codes::nvfp4_block(blk);
+                    for half in 0..2 {
+                        let wf = &mut self.wf[(p * blocks + 2 * b + half) * floats..][..floats];
+                        wf[2 * k..2 * k + 2].fill(d[2 * half]);
+                        wf[4 + 2 * k..4 + 2 * k + 2].fill(d[2 * half + 1]);
+                    }
+                    codes[64 * b..64 * b + 64].copy_from_slice(&w);
+                    continue;
+                }
                 // This row's two lanes of the block's float32 values and of sub-block `s`'s scale.
                 let wf = &mut self.wf[(p * blocks + b) * floats..][..floats];
                 let sc = &mut self.sc[(p * blocks + b) * scales * 4..][..scales * 4];
@@ -268,6 +284,7 @@ impl Scratch {
                         }
                         q6_codes(blk, (&mut codes[256 * b..256 * b + 256]).try_into().expect("256 codes"));
                     }
+                    Kind::Sixteens => unreachable!("taken above"),
                     Kind::Q6 => {
                         // Another format of that shape, by its plain decoder.
                         let (d, scales, w) = crate::quant::codes::signed16(dtype, blk);
@@ -379,6 +396,18 @@ impl Scratch {
                         let dw = f32s(wf(r));
                         for j in 0..TP {
                             y[r][j] = vfmaq_f32(y[r][j], vmulq_f32(dw, da(j)), vcvtq_f32_s32(i[r][j]));
+                        }
+                    }
+                }
+                Kind::Sixteens => {
+                    // y = fma(dw * da, I, y) for the first sub-block of 16 (the block's first two steps of eight),
+                    // then for the second.
+                    let (first, second) = (sums(0..2), sums(2..4));
+                    for r in 0..2 {
+                        let (d0, d1) = (f32s(wf(r)), f32s(&wf(r)[4..]));
+                        for j in 0..TP {
+                            y[r][j] = vfmaq_f32(y[r][j], vmulq_f32(d0, da(j)), vcvtq_f32_s32(first[r][j]));
+                            y[r][j] = vfmaq_f32(y[r][j], vmulq_f32(d1, da(j)), vcvtq_f32_s32(second[r][j]));
                         }
                     }
                 }

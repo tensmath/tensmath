@@ -24,8 +24,8 @@
 //! value, `tanh` and `log1p` at most 3, measured over millions of inputs by the tests; CUDA documents
 //! 2 for `expf` and `tanhf` and 1 for `log1pf`),
 //! and they make a reply independent of where it was computed. The cost was a change in the last bits of every logit when they were introduced
-//! (in tenslib v0.16, where this code began), within the tolerances every check against llama.cpp and against the
-//! reference implementations uses.
+//! (in tenslib v0.16, where this code began), within the tolerances every check against the reference
+//! implementations uses.
 //!
 //! ## cos, sin, ln and powers
 //!
@@ -298,7 +298,8 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
 }
 
-/// softplus(x) = ln(1 + e^x), and x itself above 20, as ggml's `softplus` does.
+/// softplus(x) = ln(1 + e^x), and x itself above 20.
+// As ggml's softplus.
 pub fn softplus(x: f32) -> f32 {
     if x > 20.0 { x } else { log1p(exp(x)) }
 }

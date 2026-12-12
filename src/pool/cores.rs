@@ -28,8 +28,9 @@ use std::path::Path;
 /// On Linux (`linux`, below): the performance cores of an Intel hybrid chip, or the cores above the lowest capacity of an
 /// ARM chip with cores of several capacities.
 ///
-/// Measured 2026-12-02 on an M6 with llama.cpp f6d944f6d (llama-bench, CPU only, Llama-3.2-1B Q4_K_M): generation
-/// 149 tokens/s on 6 threads, 146 on 8, 134 on 12.
+/// Measured 2026-12-02 on an M6 (CPU only, Llama-3.2-1B Q4_K_M): generation 149 tokens/s on 6 threads, 146 on 8,
+/// 134 on 12.
+// Measured with llama.cpp f6d944f6d's llama-bench.
 pub fn performance_cores() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {

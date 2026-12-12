@@ -2,7 +2,7 @@
 //!
 //! A block of a quantised format is a float scale or two, some small integer scales, and a small signed integer for
 //! each value: the value is `d * sc * w` (for Q2_K, less a minimum `dmin * m`). The decoders in the files beside
-//! this one multiply that out at once, value by value, as ggml writes it. The ones here stop before
+//! this one multiply that out at once, value by value, as the format's definition writes it. The ones here stop before
 //! the multiplication, for the code that can do better with the integers:
 //!
 //! ```text
@@ -99,7 +99,7 @@ pub(crate) fn signed16_decoder(dtype: DTypeId) -> Option<fn(&[u8]) -> Signed16> 
 /// A block of Q3_K as integers ([`Signed16`]): `d`, the 16 sub-block scales less 32, and the 256 values over
 /// their scales, `q - 4` where the high bit is clear.
 ///
-/// The ggml_q3_k layout (as `quant::kquants::dequant_q3_k` reads it): in half h, value
+/// The Q3_K layout (as `quant::kquants::dequant_q3_k` reads it): in half h, value
 /// `128 h + 32 j + l` is `(qs[32 h + l] >> 2 j) & 3`, less 4 unless bit `4 h + j` of `hmask[l]` is set, with
 /// scale `8 h + 2 j + l / 16`; the 16 six-bit scales are the low nibbles of bytes 96..104 (scales 0..8), their
 /// high nibbles (8..16), and two bits each of bytes 104..108 (scale i: bits `2 (i / 4)` of byte `104 + i % 4`).
@@ -127,7 +127,7 @@ pub(crate) fn q3_block(b: &[u8]) -> Signed16 {
 /// A block of IQ4_XS as integers ([`Signed16`]): `d`, each sub-block of 32's scale `ls - 32` for both its halves
 /// of 16, and the values' KVALUES_IQ4NL entries.
 ///
-/// The ggml_iq4_xs layout (as `quant::iquants::dequant_iq4_xs` reads it): sub-block ib's
+/// The IQ4_XS layout (as `quant::iquants::dequant_iq4_xs` reads it): sub-block ib's
 /// scale is the nibble `ib % 2` of `scales_l[ib / 2]` (byte 4 + ib / 2) with bits `2 ib` of `scales_h` (bytes
 /// 2..4) above it, less 32; its value j < 16 is the low nibble of `qs[16 ib + j]` (byte 8 + 16 ib + j) and j + 16
 /// the high nibble.
@@ -153,7 +153,7 @@ pub(crate) fn iq4xs_block(b: &[u8]) -> Signed16 {
 
 /// A block of IQ4_NL as integers: `d`, and the 32 values' KVALUES_IQ4NL entries (value i is `d * w[i]`).
 ///
-/// The ggml_iq4_nl layout (as `quant::iquants::dequant_iq4_nl` reads it): value j < 16 is the
+/// The IQ4_NL layout (as `quant::iquants::dequant_iq4_nl` reads it): value j < 16 is the
 /// low nibble of `qs[j]` (byte 2 + j), value j + 16 the high nibble. The table's values run from -127 to 113.
 #[inline(always)]
 pub(crate) fn iq4nl_block(b: &[u8]) -> (f32, [i8; 32]) {
@@ -166,7 +166,7 @@ pub(crate) fn iq4nl_block(b: &[u8]) -> (f32, [i8; 32]) {
 /// A block of MXFP4 as integers: its scale `e8m0_half(e)`, and the 32 values' KVALUES_FP4 entries (the E2M1
 /// values doubled; value i is `w[i] * d`).
 ///
-/// The ggml_mxfp4 layout (as `quant::small::dequant_mxfp4` reads it): the scale byte first, then
+/// The MXFP4 layout (as `quant::small::dequant_mxfp4` reads it): the scale byte first, then
 /// value j < 16 in the low nibble of byte 1 + j and value j + 16 in the high nibble.
 #[inline(always)]
 pub(crate) fn mxfp4_block(b: &[u8]) -> (f32, [i8; 32]) {
@@ -174,6 +174,27 @@ pub(crate) fn mxfp4_block(b: &[u8]) -> (f32, [i8; 32]) {
     let mut w = [0i8; 32];
     nibble_entries(&KVALUES_FP4, b[1..17].try_into().expect("16 bytes"), &mut w);
     (super::small::e8m0_half(b[0]), w)
+}
+
+/// A block of NVFP4 as integers: its four sub-blocks' scales `ue4m3_half(d[s])`, and the 64 values' KVALUES_FP4
+/// entries in element order (the E2M1 values doubled; value i is `w[i] * d[i / 16]`).
+///
+/// The NVFP4 layout (as `quant::small::dequant_nvfp4` reads it): the four scale bytes first, then eight bytes for
+/// each sub-block s from byte 4 + 8 s, its value j < 8 in the low nibble of byte j and value j + 8 in the high one.
+#[inline(always)]
+pub(crate) fn nvfp4_block(b: &[u8]) -> ([f32; 4], [i8; 64]) {
+    use crate::generated::ggml_tables::KVALUES_FP4;
+    let mut w = [0i8; 64];
+    for (pair, out) in w.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        // Two sub-blocks' 16 bytes looked up at once: the low nibbles of all 16 come out first, then the high ones.
+        let mut e = [0i8; 32];
+        nibble_entries(&KVALUES_FP4, b[4 + 16 * pair..20 + 16 * pair].try_into().expect("16 bytes"), &mut e);
+        out[0..8].copy_from_slice(&e[0..8]);
+        out[8..16].copy_from_slice(&e[16..24]);
+        out[16..24].copy_from_slice(&e[8..16]);
+        out[24..32].copy_from_slice(&e[24..32]);
+    }
+    (std::array::from_fn(|s| super::small::ue4m3_half(b[s])), w)
 }
 
 // No table value is -128 (module header).
@@ -191,7 +212,7 @@ pub(crate) type Q2Block = (f32, f32, [i32; 16], [i32; 16], [i8; 256]);
 
 /// A block of Q2_K as integers ([`Q2Block`]).
 ///
-/// The ggml_q2_k layout (as `quant::kquants::dequant_q2_k` reads it): in half h, value
+/// The Q2_K layout (as `quant::kquants::dequant_q2_k` reads it): in half h, value
 /// `128 h + 32 j + l` is `(qs[32 h + l] >> 2 j) & 3` (qs at byte 16), with scale byte `8 h + 2 j + l / 16`: its low
 /// nibble the scale, its high nibble the minimum; `d` at byte 80, `dmin` at 82.
 #[inline(always)]
