@@ -271,6 +271,96 @@ pub fn quantize_into(dtype: DTypeId, values: &[f32], out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
+/// Whether [`quantize_weighted_into`] writes blocks of `dtype`.
+pub fn can_quantize_weighted(dtype: DTypeId) -> bool {
+    weighted_encoder(dtype).is_some()
+}
+
+/// A weighted encoder: a block's values, its columns' weights and its row's `sigma2` (read by the legacy formats only).
+type WeightedFn = fn(&[f32], &[f32], f32, &mut [u8]);
+
+fn weighted_encoder(dtype: DTypeId) -> Option<(usize, usize, WeightedFn)> {
+    use encode::{iquants, kquants};
+    macro_rules! k {
+        ($f:path, $n:literal) => {
+            |x: &[f32], w: &[f32], _s: f32, out: &mut [u8]| {
+                out.copy_from_slice(&$f(x.try_into().expect("a block"), w.try_into().expect("its weights")))
+            }
+        };
+    }
+    macro_rules! legacy {
+        ($f:path) => {
+            |x: &[f32], w: &[f32], s: f32, out: &mut [u8]| {
+                out.copy_from_slice(&$f(x.try_into().expect("a block"), w.try_into().expect("its weights"), s))
+            }
+        };
+    }
+    Some(match dtype {
+        DTypeId::GgmlQ2K => (256, 84, k!(kquants::q2_k_weighted, 256)),
+        DTypeId::GgmlQ3K => (256, 110, k!(kquants::q3_k_weighted, 256)),
+        DTypeId::GgmlQ4K => (256, 144, k!(kquants::q4_k_weighted, 256)),
+        DTypeId::GgmlQ5K => (256, 176, k!(kquants::q5_k_weighted, 256)),
+        DTypeId::GgmlQ6K => (256, 210, k!(kquants::q6_k_weighted, 256)),
+        DTypeId::GgmlIq4Xs => (256, 136, k!(iquants::iq4_xs_weighted, 256)),
+        DTypeId::GgmlIq4Nl => (32, 18, k!(iquants::iq4_nl_weighted, 32)),
+        DTypeId::GgmlIq3Xxs => (256, 98, k!(iquants::iq3_xxs_weighted, 256)),
+        DTypeId::GgmlIq3S => (256, 110, k!(iquants::iq3_s_weighted, 256)),
+        DTypeId::GgmlIq2S => (256, 82, k!(iquants::iq2_s_weighted, 256)),
+        DTypeId::GgmlQ4_0 => (32, 18, legacy!(encode::q4_0_weighted)),
+        DTypeId::GgmlQ4_1 => (32, 20, legacy!(encode::q4_1_weighted)),
+        DTypeId::GgmlQ5_0 => (32, 22, legacy!(encode::q5_0_weighted)),
+        DTypeId::GgmlQ5_1 => (32, 24, legacy!(encode::q5_1_weighted)),
+        _ => return None,
+    })
+}
+
+/// Quantises rows of `row_len` f32 values to blocks of `dtype` with an importance matrix, appending their bytes to
+/// `out`: `weights` holds one weight a column (`row_len` of them, the matrix's entry for the tensor), the same for
+/// every row. Each block is written as its format's quantiser with `quant_weights` writes it
+/// (`quantize_<type>(..., quant_weights)`, what llama-quantize writes with `--imatrix`): Q2_K to Q6_K, IQ4_XS, IQ4_NL,
+/// Q4_0, Q4_1, Q5_0, Q5_1 ([`encode`]). The legacy four weigh each value with its whole row's `sigma2`, so rows are
+/// the unit of work; rows are spread over the thread pool, which changes no byte.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `dtype` has no weighted encoder here ([`can_quantize_weighted`]), a row is not whole
+/// blocks, `values` is not whole rows, or `weights` is not one a column.
+pub fn quantize_weighted_into(
+    dtype: DTypeId,
+    values: &[f32],
+    row_len: usize,
+    weights: &[f32],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let unsupported = |detail: String| Error::Unsupported { detail };
+    let Some((elements, bytes, encode)) = weighted_encoder(dtype) else {
+        return Err(unsupported(format!(
+            "quantising to {} with an importance matrix is not implemented",
+            dtype.name()
+        )));
+    };
+    if row_len == 0 || !row_len.is_multiple_of(elements) || !values.len().is_multiple_of(row_len) {
+        return Err(unsupported(format!("rows of {row_len} values are not whole blocks of {}", dtype.name())));
+    }
+    if weights.len() != row_len {
+        return Err(unsupported(format!("{} weights for rows of {row_len} values", weights.len())));
+    }
+    let row_bytes = row_len / elements * bytes;
+    let rows = values.len() / row_len;
+    let start = out.len();
+    out.resize(start + rows * row_bytes, 0);
+    let legacy = elements == 32 && dtype != DTypeId::GgmlIq4Nl;
+    crate::pool::global().for_each_chunk_mut(&mut out[start..], row_bytes, |r, written| {
+        let row = &values[r * row_len..(r + 1) * row_len];
+        let sigma2 = if legacy { encode::row_sigma2(row) } else { 0.0 };
+        for (b, block) in written.chunks_exact_mut(bytes).enumerate() {
+            let at = b * elements;
+            encode(&row[at..at + elements], &weights[at..at + elements], sigma2, block);
+        }
+    });
+    Ok(())
+}
+
 /// [`quantize_into`] into a new vector.
 ///
 /// # Errors

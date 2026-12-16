@@ -1,6 +1,6 @@
 [package]
 name = "tensmath"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.99"
 description = "CPU arithmetic for language models, full-precision or quantised: float and GGUF block formats decoded, dot and matrix products in a defined order, llama.cpp's packed 8-bit products and a model's other operations, with AVX2 and NEON code that gives the scalar definition's bits."

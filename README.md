@@ -15,8 +15,9 @@ each result.
   float32, to exactly the values each format defines.
 - **Formats written:** float32 values to F16, BF16 and FP8 (E4M3), rounded as each format defines, and to 21 of
   the block formats (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, the ternary and FP4
-  ones, Q1_0 and Q2_0), byte for byte what the reference encoder writes without an importance matrix. The four IQ
-  formats that need one (IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M) are read only.
+  ones, Q1_0 and Q2_0), byte for byte what the reference encoder writes without an importance matrix; 14 of them
+  (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S) also with one, one weight a column. The
+  four IQ formats that need one always (IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M) are read only.
 - **The file formats' names:** a GGUF type code, its name (`Q4_K`) or a safetensors `dtype` string gives the
   format, and a format gives the bytes its values take.
 - **Products in a defined order:** a dot product, and matrix products of stored weight rows with rows of

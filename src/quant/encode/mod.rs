@@ -31,11 +31,17 @@
 //! Values that are not numbers or are infinite give whatever bytes the arithmetic makes: no result is defined for
 //! them, and nothing here panics on them.
 //!
+//! ## With an importance matrix
+//!
+//! The quantisers that take one (`quantize_<type>(..., quant_weights)`, what llama-quantize writes with `--imatrix`)
+//! are written for Q2_K to Q6_K, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S ([`kquants`], [`iquants`]: `<type>_weighted`), IQ4_NL, and Q4_0, Q4_1,
+//! Q5_0, Q5_1 (here: `<type>_weighted`, which take their row's `sigma2`, [`row_sigma2`]);
+//! [`quantize_weighted_into`](super::quantize_weighted_into) writes whole rows with them.
+//!
 //! ## What is not written
 //!
-//! IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M have no quantiser without an importance matrix, and the quantisers that take
-//! one (`quantize_<type>` with `quant_weights`) are not transcribed yet: neither is written here.
-//! [`can_quantize`](super::can_quantize) says which formats are.
+//! IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M (no quantiser without an importance matrix, and none with one transcribed yet). [`can_quantize`](super::can_quantize) and
+//! [`can_quantize_weighted`](super::can_quantize_weighted) say which formats are.
 
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_<type>_ref: the encoders. pack_f16 is
 // GGML_FP32_TO_FP16. The build compared with is libggml-base for x86-64 without FMA instructions, which contracts no
@@ -410,6 +416,91 @@ macro_rules! sized {
             block.copy_from_slice(&$f(values));
         }
     };
+}
+
+// ---- the legacy formats with an importance matrix ----------------------------------------------------------------
+//
+// `quantize_q4_0` / `q4_1` / `q5_0` / `q5_1(..., quant_weights)`: each block's weights are `qw * sqrtf(sigma2 + x^2)`
+// with the whole row's `sigma2` ([`row_sigma2`]), so a block cannot be written without its row. No level is found
+// again from the stored float16 values.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q4_0_impl .. quantize_row_q5_1_impl
+
+/// A row's `sigma2` for the legacy formats' weights: the float32 sum of `x^2` over the row, in order, over its length.
+pub fn row_sigma2(row: &[f32]) -> f32 {
+    let mut s2 = 0.0f32;
+    for &v in row {
+        s2 += v * v;
+    }
+    s2 / row.len() as f32
+}
+
+/// `qw * sqrtf(sigma2 + x^2)` for a block of 32.
+fn legacy_weights(x: &[f32; 32], qw: &[f32; 32], sigma2: f32) -> [f32; 32] {
+    std::array::from_fn(|j| qw[j] * (sigma2 + x[j] * x[j]).sqrt())
+}
+
+/// The low nibbles of 32 levels, element j and j + 16 in byte j.
+fn nibbles(levels: &[i32; 32]) -> [u8; 16] {
+    std::array::from_fn(|j| ((levels[j] & 0xF) | ((levels[j + 16] & 0xF) << 4)) as u8)
+}
+
+/// The fifth bits of 32 levels as one little-endian word, element j at bit j.
+fn fifth_bits(levels: &[i32; 32]) -> [u8; 4] {
+    let mut qh = 0u32;
+    for j in 0..32 {
+        qh |= (((levels[j] & 0x10) >> 4) as u32) << j;
+    }
+    qh.to_le_bytes()
+}
+
+/// Q4_0 with an importance matrix: `make_qx_quants(32, 8)` with the weights, levels 0..15, `d` its scale.
+pub fn q4_0_weighted(x: &[f32; 32], qw: &[f32; 32], sigma2: f32) -> [u8; 18] {
+    let w = legacy_weights(x, qw, sigma2);
+    let mut levels = [0i32; 32];
+    let d = search::make_qx_quants_weighted(8, x, &w, &mut levels);
+    let mut b = [0u8; 18];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..].copy_from_slice(&nibbles(&levels));
+    b
+}
+
+/// Q4_1 with an importance matrix: `make_qkx3_quants(32, 15, -0.9, 0.05, 36 steps)` with the weights; `m` minus its
+/// minimum.
+pub fn q4_1_weighted(x: &[f32; 32], qw: &[f32; 32], sigma2: f32) -> [u8; 20] {
+    let w = legacy_weights(x, qw, sigma2);
+    let mut levels = [0i32; 32];
+    let (d, the_min) = search::make_qkx3_quants(15, x, &w, search::FM09, search::F005, 36, &mut levels);
+    let mut b = [0u8; 20];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..4].copy_from_slice(&pack_f16(-the_min));
+    b[4..].copy_from_slice(&nibbles(&levels));
+    b
+}
+
+/// Q5_0 with an importance matrix: `make_qx_quants(32, 16)` with the weights, levels 0..31, `d` its scale.
+pub fn q5_0_weighted(x: &[f32; 32], qw: &[f32; 32], sigma2: f32) -> [u8; 22] {
+    let w = legacy_weights(x, qw, sigma2);
+    let mut levels = [0i32; 32];
+    let d = search::make_qx_quants_weighted(16, x, &w, &mut levels);
+    let mut b = [0u8; 22];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..6].copy_from_slice(&fifth_bits(&levels));
+    b[6..].copy_from_slice(&nibbles(&levels));
+    b
+}
+
+/// Q5_1 with an importance matrix: `make_qkx3_quants(32, 31, -0.9, 0.05, 36 steps)` with the weights; `m` minus its
+/// minimum.
+pub fn q5_1_weighted(x: &[f32; 32], qw: &[f32; 32], sigma2: f32) -> [u8; 24] {
+    let w = legacy_weights(x, qw, sigma2);
+    let mut levels = [0i32; 32];
+    let (d, the_min) = search::make_qkx3_quants(31, x, &w, search::FM09, search::F005, 36, &mut levels);
+    let mut b = [0u8; 24];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..4].copy_from_slice(&pack_f16(-the_min));
+    b[4..8].copy_from_slice(&fifth_bits(&levels));
+    b[8..].copy_from_slice(&nibbles(&levels));
+    b
 }
 
 /// The encoder of `dtype`, with the values and bytes of its block, or `None` if it is not written here.

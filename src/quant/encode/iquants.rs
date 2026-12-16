@@ -34,6 +34,11 @@ fn iq4_index(v: f32) -> usize {
 /// scales `(t - 8 + kvalues[0]) / mx`, each with weights `x^2` refitted to `sum w q x / sum w q q`; the best by
 /// `sumqx^2 > best * sumq2`. Returns the scale, 0 for a block whose largest |x| is below 1e-15.
 fn iq4_scale(xb: &[f32]) -> f32 {
+    iq4_scale_weighted(xb, None)
+}
+
+/// [`iq4_scale`] with weights `wb` in place of `x^2` where given (the quantisers with an importance matrix).
+fn iq4_scale_weighted(xb: &[f32], wb: Option<&[f32]>) -> f32 {
     let kv0 = f32::from(KVALUES_IQ4NL[0]);
     let (amax, mx) = largest_strict(xb);
     if amax < GROUP_MAX_EPS {
@@ -46,8 +51,11 @@ fn iq4_scale(xb: &[f32]) -> f32 {
         idt[t] = (t as f32 - 8.0 + kv0) / mx;
     }
     let (mut sqx, mut sq2) = ([0.0f32; 16], [0.0f32; 16]);
-    for &v in xb {
-        let w = v * v;
+    for (i, &v) in xb.iter().enumerate() {
+        let w = match wb {
+            Some(wb) => wb[i],
+            None => v * v,
+        };
         for t in 0..16 {
             let q = f32::from(KVALUES_IQ4NL[iq4_index(idt[t] * v)]);
             sqx[t] += w * q * v;
@@ -102,10 +110,14 @@ pub fn iq4_nl(x: &[f32; 32]) -> [u8; 18] {
 ///
 /// The reference quantiser for IQ4_XS.
 pub fn iq4_xs(x: &[f32; 256]) -> [u8; 136] {
+    iq4_xs_impl(x, None)
+}
+
+fn iq4_xs_impl(x: &[f32; 256], w: Option<&[f32; 256]>) -> [u8; 136] {
     let mut scales = [0.0f32; 8];
     let (mut max_scale, mut amax_scale) = (0.0f32, 0.0f32);
     for ib in 0..8 {
-        let d = iq4_scale(&x[32 * ib..32 * ib + 32]);
+        let d = iq4_scale_weighted(&x[32 * ib..32 * ib + 32], w.map(|w| &w[32 * ib..32 * ib + 32]));
         scales[ib] = d;
         if d.abs() > amax_scale {
             amax_scale = d.abs();
@@ -132,6 +144,43 @@ pub fn iq4_xs(x: &[f32; 256]) -> [u8; 136] {
     b[..2].copy_from_slice(&pack_f16(d));
     b[2..4].copy_from_slice(&sh.to_le_bytes());
     b
+}
+
+/// The IQ4 quantisers' weights with an importance matrix: `qw * sqrtf(s2 + x^2)`, `s2 = sum x^2 * (2 / n)` over the
+/// `n` values given (IQ4_NL's block of 32, IQ4_XS's 256).
+fn iq4_weights(x: &[f32], qw: &[f32], w: &mut [f32]) {
+    let mut s2 = 0.0f32;
+    for &v in x {
+        s2 += v * v;
+    }
+    s2 *= 2.0 / x.len() as f32;
+    for i in 0..x.len() {
+        w[i] = qw[i] * (s2 + x[i] * x[i]).sqrt();
+    }
+}
+
+/// IQ4_NL with an importance matrix (`quantize_iq4_nl(..., quant_weights)`): [`iq4_nl`] with `iq4_weights`.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_iq4_nl, quantize_row_iq4_nl_impl
+pub fn iq4_nl_weighted(x: &[f32; 32], qw: &[f32; 32]) -> [u8; 18] {
+    let mut w = [0.0f32; 32];
+    iq4_weights(x, qw, &mut w);
+    let d = iq4_scale_weighted(x, Some(&w));
+    let idd = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let mut b = [0u8; 18];
+    b[..2].copy_from_slice(&pack_f16(d));
+    for j in 0..16 {
+        b[2 + j] = (iq4_index(idd * x[j]) | (iq4_index(idd * x[j + 16]) << 4)) as u8;
+    }
+    b
+}
+
+/// IQ4_XS with an importance matrix (`quantize_iq4_xs(..., quant_weights)`): [`iq4_xs`] with `iq4_weights` over the
+/// 256 values.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_iq4_xs, quantize_row_iq4_nl_impl
+pub fn iq4_xs_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 136] {
+    let mut w = [0.0f32; 256];
+    iq4_weights(x, qw, &mut w);
+    iq4_xs_impl(x, Some(&w))
 }
 
 /// A grid of algorithms.quantize_iq_grids: its points as levels, the index of each pattern that is a point, and each
@@ -372,6 +421,23 @@ fn largest_of(xval: &[f32]) -> f32 {
 ///
 /// The reference quantiser for IQ3_XXS.
 pub fn iq3_xxs(x: &[f32; 256]) -> [u8; 98] {
+    iq3_xxs_impl(x, None)
+}
+
+/// IQ3_XXS with an importance matrix (`quantize_iq3_xxs(..., quant_weights)`): [`iq3_xxs`] with the weights
+/// `qw * sqrtf(sigma2 + x^2)` (`grid_weights`) in place of `x^2`.
+pub fn iq3_xxs_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 98] {
+    iq3_xxs_impl(x, Some(qw))
+}
+
+/// The weights of the grid types with an importance matrix: `qw * sqrtf(sigma2 + x^2)` for the values `xb` of a group
+/// and their columns' `qw`, `sigma2 = 2 sum x^2 / 256` over the whole 256 values `x` (summed in order).
+fn grid_weights<const N: usize>(x: &[f32; 256], xb: &[f32], qw: &[f32]) -> [f32; N] {
+    let sigma2 = 2.0 * x.iter().fold(0.0f32, |s, v| s + v * v) / 256.0;
+    std::array::from_fn(|i| qw[i] * (sigma2 + xb[i] * xb[i]).sqrt())
+}
+
+fn iq3_xxs_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 98] {
     let p = GridSearch { grid: iq3xxs_grid(), kmax: 8, km2: 15.0, ns: 15, step: 0.2, on0: true, refit_all: false };
     let mut b = [0u8; 98];
     let mut sas = [0u32; 8];
@@ -379,7 +445,10 @@ pub fn iq3_xxs(x: &[f32; 256]) -> [u8; 98] {
     let mut max_scale = 0.0f32;
     for ib in 0..8 {
         let xb = &x[32 * ib..32 * ib + 32];
-        let w: [f32; 32] = std::array::from_fn(|i| xb[i] * xb[i]);
+        let w: [f32; 32] = match qw {
+            Some(qw) => grid_weights(x, xb, &qw[32 * ib..]),
+            None => std::array::from_fn(|i| xb[i] * xb[i]),
+        };
         let waux: [f32; 32] = std::array::from_fn(|i| w[i].sqrt());
         let mut xval = [0.0f32; 32];
         let mut bsig = [0u32; 4];
@@ -457,13 +526,26 @@ fn sign_bytes<const N: usize>(xb: &[f32]) -> [u8; N] {
 /// their signs 4 bytes early while their `qh` bits stay in place, and they decode wrongly. The bytes here are the
 /// reference's for every block with no all-zero block of 32 before a block with a value.
 pub fn iq3_s(x: &[f32; 256]) -> [u8; 110] {
+    iq3_s_impl(x, None)
+}
+
+/// IQ3_S with an importance matrix (`quantize_iq3_s(..., quant_weights)`): [`iq3_s`] (its DECISION included) with the
+/// weights `qw * sqrtf(sigma2 + x^2)` in place of `x^2`.
+pub fn iq3_s_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 110] {
+    iq3_s_impl(x, Some(qw))
+}
+
+fn iq3_s_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 110] {
     let p = GridSearch { grid: iq3s_grid(), kmax: 8, km2: 15.0, ns: 9, step: 0.2, on0: false, refit_all: true };
     let mut b = [0u8; 110];
     let mut scales = [0.0f32; 8];
     let mut max_scale = 0.0f32;
     for ib in 0..8 {
         let xb = &x[32 * ib..32 * ib + 32];
-        let w: [f32; 32] = std::array::from_fn(|i| xb[i] * xb[i]);
+        let w: [f32; 32] = match qw {
+            Some(qw) => grid_weights(x, xb, &qw[32 * ib..]),
+            None => std::array::from_fn(|i| xb[i] * xb[i]),
+        };
         let waux: [f32; 32] = std::array::from_fn(|i| w[i].sqrt());
         let xval: [f32; 32] = std::array::from_fn(|i| xb[i].abs());
         let mut bsig: [u8; 4] = sign_bytes(xb);
@@ -507,6 +589,16 @@ pub fn iq3_s(x: &[f32; 256]) -> [u8; 110] {
 ///
 /// The reference quantiser for IQ2_S.
 pub fn iq2_s(x: &[f32; 256]) -> [u8; 82] {
+    iq2_s_impl(x, None)
+}
+
+/// IQ2_S with an importance matrix (`quantize_iq2_s(..., quant_weights)`): [`iq2_s`] with the weights
+/// `qw * sqrtf(sigma2 + x^2)` in place of `0.25 sigma2 + x^2`.
+pub fn iq2_s_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 82] {
+    iq2_s_impl(x, Some(qw))
+}
+
+fn iq2_s_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 82] {
     let p = GridSearch { grid: iq2s_grid(), kmax: 3, km2: 5.0, ns: 9, step: 0.1, on0: true, refit_all: false };
     let mut b = [0u8; 82];
     let mut scales = [0.0f32; 16];
@@ -515,7 +607,10 @@ pub fn iq2_s(x: &[f32; 256]) -> [u8; 82] {
     let sigma2 = 2.0 * sx2 / 256.0;
     for ib in 0..16 {
         let xb = &x[16 * ib..16 * ib + 16];
-        let w: [f32; 16] = std::array::from_fn(|i| 0.25 * sigma2 + xb[i] * xb[i]);
+        let w: [f32; 16] = match qw {
+            Some(qw) => grid_weights(x, xb, &qw[16 * ib..]),
+            None => std::array::from_fn(|i| 0.25 * sigma2 + xb[i] * xb[i]),
+        };
         let waux: [f32; 16] = std::array::from_fn(|i| w[i].sqrt());
         let xval: [f32; 16] = std::array::from_fn(|i| xb[i].abs());
         let mut bsig: [u8; 2] = sign_bytes(xb);

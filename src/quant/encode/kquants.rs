@@ -9,7 +9,10 @@
 
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q2_K_ref to quantize_row_q6_K_ref
 
-use super::search::{F01, GROUP_MAX_EPS, Loss, Qkx2, make_q3_quants, make_qkx2_quants, make_qx_quants};
+use super::search::{
+    F01, F005, FM09, GROUP_MAX_EPS, Loss, Qkx2, ksigma2, kweights, make_q3_quants, make_qkx2_quants, make_qkx3_quants,
+    make_qp_quants, make_qx_quants, make_qx_quants_weighted,
+};
 use super::{clamp, f16round, nearest_int, pack_f16};
 use crate::quant::kquants::scale_min_k4;
 
@@ -250,11 +253,27 @@ pub fn q5_k(x: &[f32; 256]) -> [u8; 176] {
 ///
 /// The reference quantiser for Q6_K.
 pub fn q6_k(x: &[f32; 256]) -> [u8; 210] {
+    q6_k_impl(x, None)
+}
+
+/// Q6_K with an importance matrix (`quantize_q6_K(..., quant_weights)`): as [`q6_k`], each sub-block's scale searched
+/// with the weights `qw` in place of `x^2` (the reference's weighted form with `sigma2` is commented out at the commit
+/// followed).
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q6_K_impl
+pub fn q6_k_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 210] {
+    q6_k_impl(x, Some(qw))
+}
+
+fn q6_k_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 210] {
     let mut sc = [0.0f32; 16];
     let mut levels = [0i32; 256];
     let (mut max_scale, mut amax) = (0.0f32, 0.0f32);
     for ib in 0..16 {
-        let s = make_qx_quants(32, &x[16 * ib..16 * ib + 16], &mut levels[16 * ib..16 * ib + 16]);
+        let (xs, ls) = (&x[16 * ib..16 * ib + 16], &mut levels[16 * ib..16 * ib + 16]);
+        let s = match qw {
+            Some(qw) => make_qx_quants_weighted(32, xs, &qw[16 * ib..16 * ib + 16], ls),
+            None => make_qx_quants(32, xs, ls),
+        };
         sc[ib] = s;
         if s.abs() > amax {
             amax = s.abs();
@@ -289,5 +308,193 @@ pub fn q6_k(x: &[f32; 256]) -> [u8; 210] {
         b[192 + ib] = s8[ib] as u8;
     }
     b[208..210].copy_from_slice(&pack_f16(d));
+    b
+}
+
+// ---- with an importance matrix ----------------------------------------------------------------------------------
+//
+// `quantize_<type>(..., quant_weights)`, what llama-quantize writes with an importance matrix: `qw` is the matrix's
+// weight for each of the block's 256 columns. The levels are found with weights `qw * sqrtf(sigma2 + x^2)`
+// (`kweights`), the sub-blocks' scales (and minimums) by `make_qp_quants` (Q3_K: `make_qx_quants`) weighted by each
+// sub-block's weight sum, and every level again from the stored scales, as without a matrix.
+
+/// The weights of one sub-block: `kweights` into `w`, returning their sum.
+fn sub_weights(x: &[f32; 256], qw: &[f32; 256], sigma2: f32, at: usize, w: &mut [f32]) -> f32 {
+    let n = w.len();
+    kweights(&x[at..at + n], &qw[at..at + n], sigma2, w)
+}
+
+/// Q2_K with an importance matrix: `sigma2 = sum x^2 / 256`; sixteen sub-blocks of 16 by `make_qkx3_quants(16, 3,
+/// -0.9, 0.05, 36 steps)`; 4-bit scales and minimums by `make_qp_quants(16, 15)`.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q2_K_impl
+pub fn q2_k_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 84] {
+    let sigma2 = ksigma2(x, false);
+    let (mut sc, mut mins, mut sw) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let mut levels = [0i32; 256];
+    let mut w = [0.0f32; 16];
+    for j in 0..16 {
+        sw[j] = sub_weights(x, qw, sigma2, 16 * j, &mut w);
+        let (s, m) = make_qkx3_quants(3, &x[16 * j..16 * j + 16], &w, FM09, F005, 36, &mut levels[16 * j..16 * j + 16]);
+        sc[j] = s;
+        mins[j] = m;
+    }
+    let (mut ls, mut lm) = ([0u8; 16], [0u8; 16]);
+    let d = make_qp_quants(15, &sc, &sw, &mut ls);
+    let dmin = make_qp_quants(15, &mins, &sw, &mut lm);
+    let mut sb = [0u8; 16];
+    for j in 0..16 {
+        sb[j] = ls[j] | (lm[j] << 4);
+    }
+    for j in 0..16 {
+        let dd = f16round(d) * f32::from(sb[j] & 0xF);
+        if dd == 0.0 {
+            continue;
+        }
+        let dm = f16round(dmin) * f32::from(sb[j] >> 4);
+        for ii in 0..16 {
+            levels[16 * j + ii] = clamp(nearest_int((x[16 * j + ii] + dm) / dd), 0, 3);
+        }
+    }
+    let mut b = [0u8; 84];
+    b[..16].copy_from_slice(&sb);
+    b[16..80].copy_from_slice(&two_bit_levels(&levels));
+    b[80..82].copy_from_slice(&pack_f16(d));
+    b[82..84].copy_from_slice(&pack_f16(dmin));
+    b
+}
+
+/// Q3_K with an importance matrix: `sigma2 = 2 sum x^2 / 256`; sixteen sub-blocks of 16 by `make_qx_quants(16, 4)`
+/// with the weights; the 6-bit scales by `make_qx_quants(16, 32)` of the sixteen scales weighted by the sub-blocks'
+/// weight sums.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q3_K_impl
+pub fn q3_k_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 110] {
+    let sigma2 = ksigma2(x, true);
+    let (mut sc, mut sw) = ([0.0f32; 16], [0.0f32; 16]);
+    let mut levels = [0i32; 256];
+    let mut w = [0.0f32; 16];
+    for j in 0..16 {
+        sw[j] = sub_weights(x, qw, sigma2, 16 * j, &mut w);
+        sc[j] = make_qx_quants_weighted(4, &x[16 * j..16 * j + 16], &w, &mut levels[16 * j..16 * j + 16]);
+    }
+    let mut ls = [0i32; 16];
+    let d = make_qx_quants_weighted(32, &sc, &sw, &mut ls);
+    let mut sb = [0u8; 12];
+    for j in 0..16 {
+        let l = ls[j] as u8;
+        if j < 8 {
+            sb[j] = l & 0xF;
+        } else {
+            sb[j - 8] |= (l & 0xF) << 4;
+        }
+        sb[j % 4 + 8] |= (l >> 4) << (2 * (j / 4));
+    }
+    for j in 0..16 {
+        let s = if j < 8 { sb[j] & 0xF } else { sb[j - 8] >> 4 };
+        let s = i32::from(s | (((sb[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
+        let dd = f16round(d) * s as f32;
+        if dd == 0.0 {
+            continue;
+        }
+        for ii in 0..16 {
+            levels[16 * j + ii] = clamp(nearest_int(x[16 * j + ii] / dd), -4, 3) + 4;
+        }
+    }
+    let mut hmask = [0u8; 32];
+    for j in 0..256 {
+        if levels[j] > 3 {
+            hmask[j % 32] |= 1 << (j / 32);
+            levels[j] -= 4;
+        }
+    }
+    let mut b = [0u8; 110];
+    b[..32].copy_from_slice(&hmask);
+    b[32..96].copy_from_slice(&two_bit_levels(&levels));
+    b[96..108].copy_from_slice(&sb);
+    b[108..110].copy_from_slice(&pack_f16(d));
+    b
+}
+
+/// Q4_K's and Q5_K's weighted search: `sigma2 = 2 sum x^2 / 256`; eight sub-blocks of 32 by `make_qkx3_quants(32,
+/// nmax, -0.9, 0.05, 36 steps)`; 6-bit scales and minimums by `make_qp_quants(8, 63)` (Q5_K capped at 63 once more,
+/// Q4_K not), packed and the levels found again from the stored scales.
+fn scales_and_mins_weighted(x: &[f32; 256], qw: &[f32; 256], nmax: i32, cap: bool) -> (f32, f32, [u8; 12], [i32; 256]) {
+    let sigma2 = ksigma2(x, true);
+    let (mut sc, mut mins, mut sw) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+    let mut levels = [0i32; 256];
+    let mut w = [0.0f32; 32];
+    for j in 0..8 {
+        sw[j] = sub_weights(x, qw, sigma2, 32 * j, &mut w);
+        let (s, m) =
+            make_qkx3_quants(nmax, &x[32 * j..32 * j + 32], &w, FM09, F005, 36, &mut levels[32 * j..32 * j + 32]);
+        sc[j] = s;
+        mins[j] = m;
+    }
+    let (mut ls, mut lm) = ([0u8; 8], [0u8; 8]);
+    let d = make_qp_quants(63, &sc, &sw, &mut ls);
+    let dmin = make_qp_quants(63, &mins, &sw, &mut lm);
+    let mut sb = [0u8; 12];
+    for j in 0..8 {
+        let (l_s, l_m) = if cap { (ls[j].min(63), lm[j].min(63)) } else { (ls[j], lm[j]) };
+        if j < 4 {
+            sb[j] = l_s;
+            sb[j + 4] = l_m;
+        } else {
+            sb[j + 4] = (l_s & 0xF) | ((l_m & 0xF) << 4);
+            sb[j - 4] |= (l_s >> 4) << 6;
+            sb[j] |= (l_m >> 4) << 6;
+        }
+    }
+    for j in 0..8 {
+        let (s, m) = scale_min_k4(j, &sb);
+        let dd = f16round(d) * f32::from(s);
+        if dd == 0.0 {
+            continue;
+        }
+        let dm = f16round(dmin) * f32::from(m);
+        for ii in 0..32 {
+            levels[32 * j + ii] = clamp(nearest_int((x[32 * j + ii] + dm) / dd), 0, nmax);
+        }
+    }
+    (d, dmin, sb, levels)
+}
+
+/// Q4_K with an importance matrix (`scales_and_mins_weighted` with levels 0..15), packed as [`q4_k`].
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q4_K_impl
+pub fn q4_k_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 144] {
+    let (d, dmin, sb, levels) = scales_and_mins_weighted(x, qw, 15, false);
+    let mut b = [0u8; 144];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..4].copy_from_slice(&pack_f16(dmin));
+    b[4..16].copy_from_slice(&sb);
+    for (t, j) in (0..256).step_by(64).enumerate() {
+        for l in 0..32 {
+            b[16 + 32 * t + l] = (levels[j + l] | (levels[j + l + 32] << 4)) as u8;
+        }
+    }
+    b
+}
+
+/// Q5_K with an importance matrix (`scales_and_mins_weighted` with levels 0..31), packed as [`q5_k`].
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q5_K_impl
+pub fn q5_k_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 176] {
+    let (d, dmin, sb, levels) = scales_and_mins_weighted(x, qw, 31, true);
+    let mut b = [0u8; 176];
+    b[..2].copy_from_slice(&pack_f16(d));
+    b[2..4].copy_from_slice(&pack_f16(dmin));
+    b[4..16].copy_from_slice(&sb);
+    for (t, n) in (0..256).step_by(64).enumerate() {
+        for j in 0..32 {
+            let (mut l1, mut l2) = (levels[n + j], levels[n + j + 32]);
+            if l1 > 15 {
+                l1 -= 16;
+                b[16 + j] |= 1 << (2 * t);
+            }
+            if l2 > 15 {
+                l2 -= 16;
+                b[16 + j] |= 2 << (2 * t);
+            }
+            b[48 + 32 * t + j] = (l1 | (l2 << 4)) as u8;
+        }
+    }
     b
 }

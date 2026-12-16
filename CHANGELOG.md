@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.3
+
+- Encoding with an importance matrix: `quant::quantize_weighted_into(dtype, values, row_len, weights, out)` writes
+  whole rows with one weight for each column, byte for byte what llama-quantize writes with `--imatrix`, for 14 block
+  formats: Q4_0, Q4_1, Q5_0, Q5_1, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S.
+  `quant::can_quantize_weighted` says which formats can; each block's encoder is `quant::encode::<format>_weighted`
+  (`kquants` and `iquants` for the K and IQ formats). IQ3_S writes each block's groups where they are read, as it
+  does without a matrix.
+
 ## 0.1.2
 
 - NVFP4 in the fast mode's integer products: per sub-block of 16 the exact sum of the values' table entries times
