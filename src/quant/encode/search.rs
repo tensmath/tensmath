@@ -388,7 +388,9 @@ pub(super) fn make_qp_quants(nmax: i32, x: &[f32], qw: &[f32], levels: &mut [u8]
         let l = nmax.min(nearest_int(iscale * x[i]));
         levels[i] = l as u8;
         let w = qw[i];
-        let l = f32::from(levels[i]);
+        // The sums take the level as an integer, the passes below the stored byte: the two differ only for a negative
+        // value, which IQ2_XXS's sign step gives (its first scale) and the K formats never do.
+        let l = l as f32;
         sumlx += w * x[i] * l;
         suml2 += w * l * l;
     }

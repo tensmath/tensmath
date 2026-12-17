@@ -1,5 +1,15 @@
 # Changes
 
+## 0.1.4
+
+- The four formats that exist only with an importance matrix: IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M, written by
+  `quant::quantize_weighted_into` (and `quant::encode::iquants::<format>_weighted`) byte for byte as llama-quantize
+  writes them with `--imatrix`. Every block format with a reference quantiser can now be written with a matrix (18).
+- IQ1_M without a matrix (`quant::quantize`, `iquants::iq1_m`: weights x^2), as llama-quantize writes an IQ1_M tensor
+  its matrix has no entry for.
+- A fix in the weighted K formats' scale search shared with IQ2_XXS: its final sums take the signed level. The K
+  formats never pass a negative value, so their bytes are unchanged.
+
 ## 0.1.3
 
 - Encoding with an importance matrix: `quant::quantize_weighted_into(dtype, values, row_len, weights, out)` writes

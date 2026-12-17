@@ -34,13 +34,15 @@
 //! ## With an importance matrix
 //!
 //! The quantisers that take one (`quantize_<type>(..., quant_weights)`, what llama-quantize writes with `--imatrix`)
-//! are written for Q2_K to Q6_K, IQ4_XS, IQ3_XXS, IQ3_S and IQ2_S ([`kquants`], [`iquants`]: `<type>_weighted`), IQ4_NL, and Q4_0, Q4_1,
+//! are written for Q2_K to Q6_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M ([`kquants`],
+//! [`iquants`]: `<type>_weighted`), IQ4_NL, and Q4_0, Q4_1,
 //! Q5_0, Q5_1 (here: `<type>_weighted`, which take their row's `sigma2`, [`row_sigma2`]);
 //! [`quantize_weighted_into`](super::quantize_weighted_into) writes whole rows with them.
 //!
 //! ## What is not written
 //!
-//! IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M (no quantiser without an importance matrix, and none with one transcribed yet). [`can_quantize`](super::can_quantize) and
+//! IQ2_XXS, IQ2_XS and IQ1_S without an importance matrix: the reference has no quantiser for them without one. IQ1_M
+//! has one (`iquants::iq1_m`, weights x^2). [`can_quantize`](super::can_quantize) and
 //! [`can_quantize_weighted`](super::can_quantize_weighted) say which formats are.
 
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_<type>_ref: the encoders. pack_f16 is
@@ -518,6 +520,7 @@ pub(crate) fn encoder(dtype: crate::dtype::DTypeId) -> Option<(usize, usize, Enc
         GgmlQ5K => (256, 176, sized!(kquants::q5_k, 256)),
         GgmlQ6K => (256, 210, sized!(kquants::q6_k, 256)),
         GgmlIq2S => (256, 82, sized!(iquants::iq2_s, 256)),
+        GgmlIq1M => (256, 56, sized!(iquants::iq1_m, 256)),
         GgmlIq3Xxs => (256, 98, sized!(iquants::iq3_xxs, 256)),
         GgmlIq3S => (256, 110, sized!(iquants::iq3_s, 256)),
         GgmlIq4Nl => (32, 18, sized!(iquants::iq4_nl, 32)),

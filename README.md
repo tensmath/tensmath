@@ -14,10 +14,10 @@ each result.
   format a model file can hold (the floats from 64 bits down to FP8, FP6 and FP4, the integers, packed or not), to
   float32, to exactly the values each format defines.
 - **Formats written:** float32 values to F16, BF16 and FP8 (E4M3), rounded as each format defines, and to 21 of
-  the block formats (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, the ternary and FP4
-  ones, Q1_0 and Q2_0), byte for byte what the reference encoder writes without an importance matrix; 14 of them
-  (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S) also with one, one weight a column. The
-  four IQ formats that need one always (IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M) are read only.
+  the block formats (the legacy ones, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M, the ternary and
+  FP4 ones, Q1_0 and Q2_0), byte for byte what the reference encoder writes without an importance matrix; with one,
+  one weight a column, 18 of them (the legacy ones, Q2_K to Q6_K and every IQ format), IQ2_XXS, IQ2_XS and IQ1_S
+  only so.
 - **The file formats' names:** a GGUF type code, its name (`Q4_K`) or a safetensors `dtype` string gives the
   format, and a format gives the bytes its values take.
 - **Products in a defined order:** a dot product, and matrix products of stored weight rows with rows of

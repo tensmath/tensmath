@@ -230,10 +230,10 @@ pub fn can_quantize(dtype: DTypeId) -> bool {
 /// Quantises f32 values to blocks of `dtype`, appending their bytes to `out`.
 ///
 /// Each block is written as its format's reference quantiser writes it with no importance matrix: Q4_0, Q4_1, Q5_0,
-/// Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0
-/// ([`encode`], which has one function a format and the two places it departs from the reference). The other block
-/// formats are read only: IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M need an importance matrix, which this library does not have
-/// yet, and Q8_1, Q8_K and the PrismML fork's formats are not written by the reference quantisers.
+/// Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ1_M, TQ1_0, TQ2_0, MXFP4, NVFP4, Q1_0 and Q2_0
+/// ([`encode`], which has one function a format and the two places it departs from the reference). IQ2_XXS, IQ2_XS and
+/// IQ1_S are written only with an importance matrix ([`quantize_weighted_into`]); Q8_1, Q8_K and the PrismML fork's
+/// formats are not written by the reference quantisers.
 ///
 /// Blocks are independent, so a row is written as its blocks in turn; long inputs are spread over the thread pool,
 /// which changes no byte.
@@ -306,6 +306,10 @@ fn weighted_encoder(dtype: DTypeId) -> Option<(usize, usize, WeightedFn)> {
         DTypeId::GgmlIq3Xxs => (256, 98, k!(iquants::iq3_xxs_weighted, 256)),
         DTypeId::GgmlIq3S => (256, 110, k!(iquants::iq3_s_weighted, 256)),
         DTypeId::GgmlIq2S => (256, 82, k!(iquants::iq2_s_weighted, 256)),
+        DTypeId::GgmlIq2Xxs => (256, 66, k!(iquants::iq2_xxs_weighted, 256)),
+        DTypeId::GgmlIq2Xs => (256, 74, k!(iquants::iq2_xs_weighted, 256)),
+        DTypeId::GgmlIq1S => (256, 50, k!(iquants::iq1_s_weighted, 256)),
+        DTypeId::GgmlIq1M => (256, 56, k!(iquants::iq1_m_weighted, 256)),
         DTypeId::GgmlQ4_0 => (32, 18, legacy!(encode::q4_0_weighted)),
         DTypeId::GgmlQ4_1 => (32, 20, legacy!(encode::q4_1_weighted)),
         DTypeId::GgmlQ5_0 => (32, 22, legacy!(encode::q5_0_weighted)),

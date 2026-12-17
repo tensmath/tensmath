@@ -38,7 +38,7 @@
 //! | module | what |
 //! |---|---|
 //! | [`dtype`] | the list of number formats, their names in model files and their sizes, and any stored format to f32 |
-//! | [`quant`] | GGUF's block formats decoded (Q4_0 to IQ1_M, MXFP4, NVFP4) by their definitions, and 21 of them written as the reference encoder writes them |
+//! | [`quant`] | GGUF's block formats decoded (Q4_0 to IQ1_M, MXFP4, NVFP4) by their definitions, and 22 of them written as the reference encoder writes them (25 with an importance matrix) |
 //! | [`dot`] | the dot product and attention's weighted sum, in one fixed order |
 //! | [`packing`], [`packed`] | the fast products: activations packed to 8-bit blocks, and integer products with them |
 //! | [`linear`] | matrix products of stored weight rows with activations, exact or fast |

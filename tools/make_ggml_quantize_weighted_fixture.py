@@ -41,7 +41,15 @@ FORMATS = {
     "IQ3_XXS": (256, 98, "quantize_iq3_xxs", 18),
     "IQ3_S": (256, 110, "quantize_iq3_s", 21),
     "IQ2_S": (256, 82, "quantize_iq2_s", 22),
+    "IQ2_XXS": (256, 66, "quantize_iq2_xxs", 16),
+    "IQ2_XS": (256, 74, "quantize_iq2_xs", 17),
+    "IQ1_S": (256, 50, "quantize_iq1_s", 19),
+    "IQ1_M": (256, 56, "quantize_iq1_m", 29),
 }
+
+
+# The formats also written without a matrix by the same function (quant_weights NULL).
+PLAIN = ("IQ1_M",)
 
 
 def weights(rng, n_rows):
@@ -74,6 +82,21 @@ def main():
             fn(row.ctypes.data, out, ctypes.c_int64(1), ctypes.c_int64(256), qw.ctypes.data)
             blocks += out.raw
         formats[name] = {"function": fn_name, "bytes_hex": blocks.hex()}
+    # IQ1_M without a matrix (quant_weights NULL: weights x^2), what llama-quantize writes for an IQ1_M tensor the
+    # matrix has no entry for.
+    plain = {}
+    for name in PLAIN:
+        values, size, fn_name, init = FORMATS[name]
+        lib.ggml_quantize_init(ctypes.c_int(init))
+        fn = getattr(lib, fn_name)
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        blocks = bytearray()
+        for r in range(x.shape[0]):
+            row = np.ascontiguousarray(x[r])
+            out = ctypes.create_string_buffer(256 // values * size)
+            fn(row.ctypes.data, out, ctypes.c_int64(1), ctypes.c_int64(256), None)
+            blocks += out.raw
+        plain[name] = {"function": fn_name + " (quant_weights NULL)", "bytes_hex": blocks.hex()}
     fixture = {
         "note": "Rows of 256 float32 values and 256 float32 weights each (little-endian), and what libggml-base's "
         "quantisers write for them with the weights as quant_weights, every row one call of one row. Made by "
@@ -83,6 +106,7 @@ def main():
         "values_f32_hex": x.astype("<f4").tobytes().hex(),
         "weights_f32_hex": w.astype("<f4").tobytes().hex(),
         "formats": formats,
+        "plain": plain,
     }
     OUT.write_text(json.dumps(fixture, indent=1) + "\n")
     print(f"wrote {OUT}: {x.shape[0]} rows, {len(formats)} formats")

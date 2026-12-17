@@ -62,7 +62,7 @@ fn every_weighted_format_gives_ggmls_bytes() {
     let weights = floats(fixture["weights_f32_hex"].as_str().unwrap());
     let rows = fixture["rows"].as_u64().unwrap() as usize;
     assert_eq!((values.len(), weights.len()), (256 * rows, 256 * rows));
-    let encoders: [(&str, Encode); 14] = [
+    let encoders: [(&str, Encode); 18] = [
         ("Q2_K", |x, w| kquants::q2_k_weighted(x, w).to_vec()),
         ("Q3_K", |x, w| kquants::q3_k_weighted(x, w).to_vec()),
         ("Q4_K", |x, w| kquants::q4_k_weighted(x, w).to_vec()),
@@ -72,6 +72,10 @@ fn every_weighted_format_gives_ggmls_bytes() {
         ("IQ3_XXS", |x, w| iquants::iq3_xxs_weighted(x, w).to_vec()),
         ("IQ3_S", |x, w| iquants::iq3_s_weighted(x, w).to_vec()),
         ("IQ2_S", |x, w| iquants::iq2_s_weighted(x, w).to_vec()),
+        ("IQ2_XXS", |x, w| iquants::iq2_xxs_weighted(x, w).to_vec()),
+        ("IQ2_XS", |x, w| iquants::iq2_xs_weighted(x, w).to_vec()),
+        ("IQ1_S", |x, w| iquants::iq1_s_weighted(x, w).to_vec()),
+        ("IQ1_M", |x, w| iquants::iq1_m_weighted(x, w).to_vec()),
         ("IQ4_NL", |x, w| by_32(x, w, |b, q, _| iquants::iq4_nl_weighted(b, q).to_vec())),
         ("Q4_0", |x, w| by_32(x, w, |b, q, s| encode::q4_0_weighted(b, q, s).to_vec())),
         ("Q4_1", |x, w| by_32(x, w, |b, q, s| encode::q4_1_weighted(b, q, s).to_vec())),
@@ -125,7 +129,7 @@ fn the_public_entry_gives_the_same_bytes() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 14);
+    assert_eq!(checked, 18);
     // Whole rows of whole blocks, and one weight a column.
     assert!(
         tensmath::quant::quantize_weighted_into(
@@ -147,4 +151,22 @@ fn the_public_entry_gives_the_same_bytes() {
         )
         .is_err()
     );
+}
+
+/// IQ1_M without a matrix (`quantize_iq1_m(..., NULL)`, weights x^2): what llama-quantize writes for an IQ1_M tensor
+/// the matrix has no entry for; also `quant::quantize`'s IQ1_M.
+#[test]
+fn iq1_m_without_a_matrix_gives_ggmls_bytes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ggml-quantize-weighted.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let values = floats(fixture["values_f32_hex"].as_str().unwrap());
+    let rows = fixture["rows"].as_u64().unwrap() as usize;
+    let want = unhex(fixture["plain"]["IQ1_M"]["bytes_hex"].as_str().unwrap());
+    for r in 0..rows {
+        let x: &[f32; 256] = values[256 * r..256 * (r + 1)].try_into().unwrap();
+        let theirs = &want[56 * r..56 * (r + 1)];
+        assert_eq!(iquants::iq1_m(x).as_slice(), theirs, "row {r}");
+        let got = tensmath::quant::quantize(tensmath::DTypeId::GgmlIq1M, x).unwrap();
+        assert_eq!(got.as_slice(), theirs, "quant::quantize row {r}");
+    }
 }

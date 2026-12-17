@@ -17,9 +17,11 @@
 
 use std::sync::OnceLock;
 
-use super::search::GROUP_MAX_EPS;
+use super::search::{F01, GROUP_MAX_EPS};
 use super::{clamp, nearest_int, pack_f16};
-use crate::generated::ggml_tables::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL};
+use crate::generated::ggml_tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL,
+};
 
 /// The index of the IQ4 table value nearest `v`: 15 minus the number of the 15 midpoints between neighbouring table
 /// values that lie above `v` (the reference's `best_index_int8`).
@@ -305,6 +307,26 @@ fn iq3s_grid() -> &'static Grid {
 fn iq2s_grid() -> &'static Grid {
     static GRID: OnceLock<Grid> = OnceLock::new();
     GRID.get_or_init(|| Grid::new(1024, |i| IQ2S_GRID[i].to_le_bytes(), 8, 2, 1))
+}
+
+/// The IQ2_XXS grid: 256 points of 8 levels of 2 bits, neighbours at the 2 nearest distances.
+fn iq2xxs_grid() -> &'static Grid {
+    static GRID: OnceLock<Grid> = OnceLock::new();
+    GRID.get_or_init(|| Grid::new(256, |i| IQ2XXS_GRID[i].to_le_bytes(), 8, 2, 2))
+}
+
+/// The IQ2_XS grid: 512 points of 8 levels of 2 bits, neighbours at the 2 nearest distances.
+fn iq2xs_grid() -> &'static Grid {
+    static GRID: OnceLock<Grid> = OnceLock::new();
+    GRID.get_or_init(|| Grid::new(512, |i| IQ2XS_GRID[i].to_le_bytes(), 8, 2, 2))
+}
+
+/// The IQ1_S and IQ1_M grid: 2048 points of 8 levels of 2 bits, neighbours at the 3 nearest distances. The table's
+/// signed values -1, 0, 1 are levels 0, 1, 2 (each byte read as a signed number plus one, so that they sort in that
+/// order).
+fn iq1s_grid() -> &'static Grid {
+    static GRID: OnceLock<Grid> = OnceLock::new();
+    GRID.get_or_init(|| Grid::new(2048, |i| IQ1S_GRID[i].to_le_bytes().map(|b| (b as i8 + 1) as u8), 8, 2, 3))
 }
 
 /// `iq_pattern(levels, bits)`: `sum l_i << (bits i)`.
@@ -645,6 +667,583 @@ fn iq2_s_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 82] {
     }
     b[..2].copy_from_slice(&pack_f16(d));
     b
+}
+
+// ---- the formats that exist only with an importance matrix: IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M ------------------------
+
+/// `iq_sumx2`: `sum x^2` in order.
+fn iq_sumx2(x: &[f32]) -> f32 {
+    x.iter().fold(0.0f32, |s, v| s + v * v)
+}
+
+/// `iq_weights`: `qw sqrtf(sigma2 + x^2)` and their square roots, into `w` and `waux`.
+fn iq_weights(xb: &[f32], qw: &[f32], sigma2: f32, w: &mut [f32], waux: &mut [f32]) {
+    for i in 0..xb.len() {
+        w[i] = qw[i] * (sigma2 + xb[i] * xb[i]).sqrt();
+        waux[i] = w[i].sqrt();
+    }
+}
+
+/// `iq_even_signs`: the magnitudes of `xb` into `xval` and each group of 8's sign bits (7 of them) into `bsig`, the
+/// signs of each 8 made even: with an odd count of negative values, the value of least `w x^2` (the first such) keeps
+/// its sign and enters `xval` negated.
+fn iq_even_signs(xb: &[f32], w: &[f32], xval: &mut [f32], bsig: &mut [u32]) {
+    for k in 0..xb.len() / 8 {
+        let (mut nflip, mut sg) = (0, 0u32);
+        for i in 0..8 {
+            let v = xb[8 * k + i];
+            if v >= 0.0 {
+                xval[8 * k + i] = v;
+            } else {
+                xval[8 * k + i] = -v;
+                nflip += 1;
+                sg |= 1 << i;
+            }
+        }
+        if nflip % 2 == 1 {
+            let mut imin = 0;
+            let mut mn = w[8 * k] * xb[8 * k] * xb[8 * k];
+            for i in 1..8 {
+                let ax = w[8 * k + i] * xb[8 * k + i] * xb[8 * k + i];
+                if ax < mn {
+                    mn = ax;
+                    imin = i;
+                }
+            }
+            xval[8 * k + imin] = -xval[8 * k + imin];
+            sg ^= 1 << imin;
+        }
+        bsig[k] = sg & 127;
+    }
+}
+
+/// Group `k`'s 8 levels at inverse scale `idd` (`lv_round`), moved to their best neighbour (at `scale`) when they are
+/// not a point of `g`; returns whether they were.
+fn iq2_group(g: &Grid, levels: &mut [i32], xval: &[f32], waux: &[f32], k: usize, idd: f32, scale: f32) -> bool {
+    let r = 8 * k..8 * k + 8;
+    for i in r.clone() {
+        levels[i] = grid_level(idd, xval[i], 3);
+    }
+    if g.index(&levels[r.clone()]).is_some() {
+        return true;
+    }
+    g.best_neighbour(&mut levels[r.clone()], &xval[r.clone()], &waux[r], scale);
+    false
+}
+
+/// IQ2_XXS with an importance matrix (`quantize_iq2_xxs(..., quant_weights)`; it has no quantiser without one), 256
+/// values to 66 bytes: sigma2 = sum x^2 / 256; blocks of 32 with weights `qw sqrtf(sigma2 + x^2)`; signs made even per
+/// 8; a block whose largest magnitude is below 1e-15 skipped; the first scale from `make_qp_quants(32, 4)` of the
+/// magnitudes, `eff = 3 scale` (the block skipped unless it is above 0); 13 trial scales `(5 + 0.1 s) / eff`, a trial
+/// whose levels equal the previous trial's passed over; then every group again at the chosen scale and the scale
+/// refitted. Block ib's words 2 ib (its four grid indices, byte k) and 2 ib + 1 (its four 7-bit sign sets at 7 k, the
+/// 4-bit scale at 28); `d = max_scale / 31`.
+pub fn iq2_xxs_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 66] {
+    let g = iq2xxs_grid();
+    let mut q2 = [0u32; 16];
+    let mut scales = [0.0f32; 8];
+    let mut max_scale = 0.0f32;
+    let sigma2 = iq_sumx2(x) / 256.0;
+    for ib in 0..8 {
+        let xb = &x[32 * ib..32 * ib + 32];
+        let (mut w, mut waux) = ([0.0f32; 32], [0.0f32; 32]);
+        iq_weights(xb, &qw[32 * ib..32 * ib + 32], sigma2, &mut w, &mut waux);
+        let (mut xval, mut bsig) = ([0.0f32; 32], [0u32; 4]);
+        iq_even_signs(xb, &w, &mut xval, &mut bsig);
+        if largest_of(&xval) < GROUP_MAX_EPS {
+            continue;
+        }
+        let mut qp = [0u8; 32];
+        let mut scale = super::search::make_qp_quants(4, &xval, &w, &mut qp);
+        let eff = scale * 3.0;
+        if eff <= 0.0 {
+            continue;
+        }
+        let mut best = 0.0f32;
+        let mut prev: Option<[i32; 32]> = None;
+        // The levels written: the best trial's, unless the scale is positive after the trials and every group is
+        // found again at it (`make_qp_quants`'s, which only a block with no positive trial keeps, before that).
+        let mut levels: [i32; 32] = qp.map(|l| i32::from(l as i8));
+        for st in -6..=6 {
+            let idd = (5.0 + st as f32 * F01) / eff;
+            let ts = 1.0 / idd;
+            let mut la = [0i32; 32];
+            for k in 0..4 {
+                iq2_group(g, &mut la, &xval, &waux, k, idd, ts);
+            }
+            if st > -6 && prev == Some(la) {
+                continue;
+            }
+            prev = Some(la);
+            let (sqx, sq2) = fit(&la, &w, &xval);
+            if sq2 > 0.0 && sqx * sqx > best * sq2 {
+                scale = sqx / sq2;
+                best = scale * sqx;
+                levels = la;
+            }
+        }
+        if scale > 0.0 {
+            let idd = 1.0 / scale;
+            for k in 0..4 {
+                iq2_group(g, &mut levels, &xval, &waux, k, idd, scale);
+            }
+            let (sqx, sq2) = fit(&levels, &w, &xval);
+            if sq2 > 0.0 {
+                scale = sqx / sq2;
+            }
+        }
+        if scale < 0.0 {
+            scale = -scale;
+            bsig = bsig.map(|b| !b & 127);
+        }
+        for k in 0..4 {
+            q2[2 * ib] |= (g.point(&levels[8 * k..8 * k + 8]) as u32) << (8 * k);
+            q2[2 * ib + 1] |= bsig[k] << (7 * k);
+        }
+        scales[ib] = scale;
+        max_scale = if max_scale > scale { max_scale } else { scale };
+    }
+    let mut b = [0u8; 66];
+    if max_scale == 0.0 {
+        return b;
+    }
+    let d = max_scale / 31.0;
+    let idd = 1.0 / d;
+    for ib in 0..8 {
+        q2[2 * ib + 1] |= u32::from(four_bit_scale(idd, scales[ib])) << 28;
+    }
+    b[..2].copy_from_slice(&pack_f16(d));
+    for (i, v) in q2.iter().enumerate() {
+        b[2 + 4 * i..6 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// IQ2_XS with an importance matrix (`quantize_iq2_xs(..., quant_weights)`; no quantiser without one), 256 values to
+/// 74 bytes: sigma2 = sum x^2 / 256; blocks of 16 with weights `qw sqrtf(sigma2 + x^2)`; signs made even per 8; a
+/// block whose largest magnitude is below 1e-15 skipped; 19 trial scales `(5 + 0.1 s) / max`, a trial with the same
+/// levels and on-grid flags as the previous one passed over; the off-grid groups of the choice searched again at the
+/// chosen scale and the scale refitted. A u16 per group (grid index | signs << 9), then the 4-bit scales (block 2 j's
+/// in the low nibble of byte j, 2 j + 1's in the high); `d = max_scale / 31`.
+pub fn iq2_xs_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 74] {
+    let g = iq2xs_grid();
+    let mut q2 = [0u16; 32];
+    let mut sc = [0u8; 8];
+    let mut scales = [0.0f32; 16];
+    let mut max_scale = 0.0f32;
+    let sigma2 = iq_sumx2(x) / 256.0;
+    for ib in 0..16 {
+        let xb = &x[16 * ib..16 * ib + 16];
+        let (mut w, mut waux) = ([0.0f32; 16], [0.0f32; 16]);
+        iq_weights(xb, &qw[16 * ib..16 * ib + 16], sigma2, &mut w, &mut waux);
+        let (mut xval, mut bsig) = ([0.0f32; 16], [0u32; 2]);
+        iq_even_signs(xb, &w, &mut xval, &mut bsig);
+        let mx = largest_of(&xval);
+        if mx < GROUP_MAX_EPS {
+            continue;
+        }
+        let mut levels = [0i32; 16];
+        let mut best = 0.0f32;
+        let mut scale = mx / 5.0;
+        let mut on = [true; 2];
+        let mut prev: Option<([i32; 16], [bool; 2])> = None;
+        for st in -9..=9 {
+            let idd = (5.0 + st as f32 * F01) / mx;
+            let ts = 1.0 / idd;
+            let mut la = [0i32; 16];
+            let mut ona = [true; 2];
+            for k in 0..2 {
+                ona[k] = iq2_group(g, &mut la, &xval, &waux, k, idd, ts);
+            }
+            if st > -9 && prev == Some((la, ona)) {
+                continue;
+            }
+            prev = Some((la, ona));
+            let (sqx, sq2) = fit(&la, &w, &xval);
+            if sq2 > 0.0 && sqx * sqx > best * sq2 {
+                scale = sqx / sq2;
+                best = scale * sqx;
+                levels = la;
+                on = ona;
+            }
+        }
+        if on.iter().any(|&o| !o) && scale > 0.0 {
+            let idd = 1.0 / scale;
+            for k in 0..2 {
+                if !on[k] {
+                    iq2_group(g, &mut levels, &xval, &waux, k, idd, scale);
+                }
+            }
+            let (sqx, sq2) = fit(&levels, &w, &xval);
+            if sq2 > 0.0 {
+                scale = sqx / sq2;
+            }
+        }
+        if scale < 0.0 {
+            scale = -scale;
+            bsig = bsig.map(|b| !b & 127);
+        }
+        for k in 0..2 {
+            q2[2 * ib + k] = g.point(&levels[8 * k..8 * k + 8]) as u16 | ((bsig[k] as u16) << 9);
+        }
+        scales[ib] = scale;
+        max_scale = if max_scale > scale { max_scale } else { scale };
+    }
+    let mut b = [0u8; 74];
+    if max_scale == 0.0 {
+        return b;
+    }
+    let d = max_scale / 31.0;
+    let idd = 1.0 / d;
+    for ib in 0..16 {
+        sc[ib / 2] |= four_bit_scale(idd, scales[ib]) << (4 * (ib % 2));
+    }
+    b[..2].copy_from_slice(&pack_f16(d));
+    for (i, v) in q2.iter().enumerate() {
+        b[2 + 2 * i..4 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    b[66..].copy_from_slice(&sc);
+    b
+}
+
+/// IQ1's level values: `XP` with the shift +1 (levels 0, 1, 2 at -1 + 1/8, 1/8, 1 + 1/8), `XM` with the shift -1.
+const IQ1_XP: [f32; 3] = [-1.0 + 0.125, 0.125, 1.0 + 0.125];
+const IQ1_XM: [f32; 3] = [-1.0 - 0.125, -0.125, 1.0 - 0.125];
+
+/// `iq1_value_order`: the indices of `xb` sorted by value, equal values in index order (C's qsort leaves their order
+/// open; this is glibc's on every block checked).
+fn iq1_value_order(xb: &[f32], order: &mut [usize]) {
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i;
+    }
+    order.sort_by(|&a, &b| xb[a].partial_cmp(&xb[b]).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+/// `iq1_find_best_neighbour2`: of the neighbours of pattern `u`, the first of least `sum w (scale xx[l] - x)^2` (the
+/// signed values, the weights themselves). Every pattern has neighbours; a NaN error everywhere gives the first.
+fn iq1_best_neighbour(g: &Grid, u: usize, xb: &[f32], w: &[f32], scale: f32, xx: &[f32; 3]) -> usize {
+    let (mut best, mut gi) = (f32::MAX, None);
+    for &j in g.neighbours(u) {
+        let mut d2 = 0.0f32;
+        for i in 0..8 {
+            let diff = scale * xx[usize::from(g.points[j as usize][i])] - xb[i];
+            d2 += w[i] * diff * diff;
+        }
+        if d2 < best {
+            best = d2;
+            gi = Some(j as usize);
+        }
+    }
+    gi.unwrap_or(usize::from(g.neighbours(u)[0]))
+}
+
+/// A group's grid index and whether its levels were a point (else their best neighbour's).
+fn iq1_group(g: &Grid, levels: &[i32], xb: &[f32], w: &[f32], scale: f32, xx: &[f32; 3]) -> (usize, bool) {
+    match g.index(levels) {
+        Some(i) => (i, true),
+        None => (iq1_best_neighbour(g, pattern(levels, 2), xb, w, scale, xx), false),
+    }
+}
+
+/// IQ1_S with an importance matrix (`quantize_iq1_s(..., quant_weights)`; no quantiser without one), 256 values to 50
+/// bytes: sigma2 = 2 sum x^2 / 256; blocks of 32 with weights `qw sqrtf(sigma2 + x^2)`; a block whose largest |x| is
+/// below 1e-12 skipped; the values sorted and, for every split i1 <= i2 of that order into levels 0, 1, 2, the scale of
+/// least weighted error with the level values `XP` (shift +1) and then `XM` (shift -1), the first best kept; a
+/// negative scale flips the levels and the shift; off-grid groups take their best neighbour and the scale is refitted
+/// when that sum is positive. `qs[4 ib + k]` the low 8 bits of group k's index, `qh[ib]` (u16) the high 3 bits at 3 k,
+/// the 3-bit scale at 12 and bit 15 for shift -1; `d = max_scale / 15`, stored times 1.125.
+pub fn iq1_s_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 50] {
+    let g = iq1s_grid();
+    let mut qs = [0u8; 32];
+    let mut qh = [0u16; 8];
+    let mut scales = [0.0f32; 8];
+    let mut shifts = [1i32; 8];
+    let mut max_scale = 0.0f32;
+    let sigma2 = 2.0 * iq_sumx2(x) / 256.0;
+    for ib in 0..8 {
+        let xb = &x[32 * ib..32 * ib + 32];
+        let (mut w, mut waux) = ([0.0f32; 32], [0.0f32; 32]);
+        iq_weights(xb, &qw[32 * ib..32 * ib + 32], sigma2, &mut w, &mut waux);
+        let mx = xb[1..].iter().fold(xb[0].abs(), |mx, v| if mx > v.abs() { mx } else { v.abs() });
+        if mx < 1e-12 {
+            continue;
+        }
+        let mut order = [0usize; 32];
+        iq1_value_order(xb, &mut order);
+        let (mut sx, mut sw) = ([0.0f32; 33], [0.0f32; 33]);
+        for (j, &i) in order.iter().enumerate() {
+            sx[j + 1] = sx[j] + w[i] * xb[i];
+            sw[j + 1] = sw[j] + w[i];
+        }
+        let (mut best, mut scale) = (-f32::MAX, mx);
+        let (mut b1, mut b2, mut shift) = (usize::MAX, usize::MAX, 0i32);
+        for i1 in 0..=32 {
+            for i2 in i1..=32 {
+                for (xx, sh) in [(&IQ1_XP, 1), (&IQ1_XM, -1)] {
+                    let sqx = (sx[i1] - sx[0]) * xx[0] + (sx[i2] - sx[i1]) * xx[1] + (sx[32] - sx[i2]) * xx[2];
+                    let sq2 = (sw[i1] - sw[0]) * xx[0] * xx[0]
+                        + (sw[i2] - sw[i1]) * xx[1] * xx[1]
+                        + (sw[32] - sw[i2]) * xx[2] * xx[2];
+                    if sq2 > 0.0 && sqx * sqx > best * sq2 {
+                        scale = sqx / sq2;
+                        best = scale * sqx;
+                        (b1, b2, shift) = (i1, i2, sh);
+                    }
+                }
+            }
+        }
+        if b1 == usize::MAX || shift == 0 {
+            continue;
+        }
+        let mut levels = [0i32; 32];
+        for (j, &i) in order.iter().enumerate() {
+            levels[i] = if j < b1 {
+                0
+            } else if j < b2 {
+                1
+            } else {
+                2
+            };
+        }
+        if scale < 0.0 {
+            levels = levels.map(|l| 2 - l);
+            scale = -scale;
+            shift = -shift;
+        }
+        let xx = if shift == 1 { &IQ1_XP } else { &IQ1_XM };
+        let mut index = [0usize; 4];
+        let mut on = true;
+        for k in 0..4 {
+            let r = 8 * k..8 * k + 8;
+            let (gi, o) = iq1_group(g, &levels[r.clone()], &xb[r.clone()], &w[r], scale, xx);
+            index[k] = gi;
+            on &= o;
+        }
+        if !on {
+            let (mut sqx, mut sq2) = (0.0f32, 0.0f32);
+            for k in 0..4 {
+                for (j, &l) in g.points[index[k]].iter().enumerate() {
+                    let q = xx[usize::from(l)];
+                    sqx += w[8 * k + j] * q * xb[8 * k + j];
+                    sq2 += w[8 * k + j] * q * q;
+                }
+            }
+            if sqx > 0.0 && sq2 > 0.0 {
+                scale = sqx / sq2;
+            }
+        }
+        let mut h = 0u16;
+        for k in 0..4 {
+            qs[4 * ib + k] = index[k] as u8;
+            h |= ((index[k] >> 8) as u16) << (3 * k);
+        }
+        qh[ib] = h;
+        scales[ib] = scale;
+        shifts[ib] = shift;
+        max_scale = if max_scale > scale { max_scale } else { scale };
+    }
+    let mut dd = 0.0f32;
+    if max_scale != 0.0 {
+        let d = max_scale / 15.0;
+        dd = d * 1.125;
+        let idd = 1.0 / d;
+        for ib in 0..8 {
+            let mut l = clamp(nearest_int(0.5 * (idd * scales[ib] - 1.0)), 0, 7) as u16;
+            if shifts[ib] == -1 {
+                l |= 8;
+            }
+            qh[ib] |= l << 12;
+        }
+    }
+    let mut b = [0u8; 50];
+    b[..2].copy_from_slice(&pack_f16(dd));
+    b[2..34].copy_from_slice(&qs);
+    for (i, v) in qh.iter().enumerate() {
+        b[34 + 2 * i..36 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// IQ1_M, 256 values to 56 bytes, as `quantize_iq1_m`: with weights `qw sqrtf(sigma2 + x^2)` (sigma2 = 2 sum x^2 / 256)
+/// where an importance matrix gives `qw`, else `x^2` (what llama-quantize writes for an IQ1_M tensor the matrix has no
+/// entry for). Blocks of 16; a block whose largest |x| is below 1e-7 skipped; the values sorted and each split
+/// i1 <= i2 tried with the four shift pairs k (the first group of 8 `XP` for k < 2, else `XM`; the second `XP` for even
+/// k), the first best kept; a negative scale flips the levels and k (0 <-> 3, 1 <-> 2); off-grid groups take their best
+/// neighbour, the scale refitted when that sum is positive. `qs[2 ib + k]` the low 8 bits of the indices, `qh[ib]` the
+/// high 3 bits (group 0 at 0, group 1 at 4) and the shift bits (0x08, 0x80); the 3-bit scales (`d0 = max_scale / 15`)
+/// at 3 (ib % 4) of u16 ib / 4; then d refitted over the whole super-block (skipped blocks included, with the levels the
+/// bytes hold) and its f16 bits, times 1.1125, in the top nibbles of the four u16.
+fn iq1_m_impl(x: &[f32; 256], qw: Option<&[f32; 256]>) -> [u8; 56] {
+    const MASKS: [u8; 4] = [0x00, 0x80, 0x08, 0x88];
+    let g = iq1s_grid();
+    let mut qs = [0u8; 32];
+    let mut qh = [0u8; 16];
+    let mut sc = [0u16; 4];
+    let mut scales = [0.0f32; 16];
+    let mut shifts = [0usize; 16];
+    let mut max_scale = 0.0f32;
+    let sigma2 = 2.0 * iq_sumx2(x) / 256.0;
+    let weights = |ib: usize| -> [f32; 16] {
+        let xb = &x[16 * ib..16 * ib + 16];
+        let (mut w, mut waux) = ([0.0f32; 16], [0.0f32; 16]);
+        match qw {
+            Some(qw) => iq_weights(xb, &qw[16 * ib..16 * ib + 16], sigma2, &mut w, &mut waux),
+            None => {
+                for i in 0..16 {
+                    w[i] = xb[i] * xb[i];
+                }
+            }
+        }
+        w
+    };
+    let xxs = |k: usize, bk: usize| -> &'static [f32; 3] {
+        let p = if k == 0 { bk < 2 } else { bk.is_multiple_of(2) };
+        if p { &IQ1_XP } else { &IQ1_XM }
+    };
+    for ib in 0..16 {
+        let xb = &x[16 * ib..16 * ib + 16];
+        let w = weights(ib);
+        let mx = xb[1..].iter().fold(xb[0].abs(), |mx, v| if mx > v.abs() { mx } else { v.abs() });
+        if mx < 1e-7 {
+            continue;
+        }
+        let mut order = [0usize; 16];
+        iq1_value_order(xb, &mut order);
+        let (mut px, mut pw) = ([[0.0f32; 17]; 2], [[0.0f32; 17]; 2]);
+        for (j, &i) in order.iter().enumerate() {
+            let h = usize::from(i >= 8);
+            px[h][j + 1] = px[h][j] + w[i] * xb[i];
+            px[1 - h][j + 1] = px[1 - h][j];
+            pw[h][j + 1] = pw[h][j] + w[i];
+            pw[1 - h][j + 1] = pw[1 - h][j];
+        }
+        let (txs, tws) = ([px[0][16], px[1][16]], [pw[0][16], pw[1][16]]);
+        let (p2, m2) = (IQ1_XP[2], IQ1_XM[2]);
+        let cp1 = IQ1_XP[0] * IQ1_XP[0] - IQ1_XP[1] * IQ1_XP[1];
+        let cp2 = IQ1_XP[1] * IQ1_XP[1] - IQ1_XP[2] * IQ1_XP[2];
+        let cm1 = IQ1_XM[0] * IQ1_XM[0] - IQ1_XM[1] * IQ1_XM[1];
+        let cm2 = IQ1_XM[1] * IQ1_XM[1] - IQ1_XM[2] * IQ1_XM[2];
+        let (mut best, mut scale) = (-f32::MAX, mx);
+        let (mut b1, mut b2, mut bk) = (usize::MAX, usize::MAX, usize::MAX);
+        for i1 in 0..=16 {
+            for i2 in i1..=16 {
+                let (mut qxp, mut qxm, mut q2p, mut q2m) = ([0.0f32; 2], [0.0f32; 2], [0.0f32; 2], [0.0f32; 2]);
+                for h in 0..2 {
+                    let sxh = px[h][i1] + px[h][i2];
+                    qxp[h] = txs[h] * p2 - sxh;
+                    qxm[h] = txs[h] * m2 - sxh;
+                    q2p[h] = tws[h] * p2 * p2 + pw[h][i1] * cp1 + pw[h][i2] * cp2;
+                    q2m[h] = tws[h] * m2 * m2 + pw[h][i1] * cm1 + pw[h][i2] * cm2;
+                }
+                let sqx = [qxp[0] + qxp[1], qxp[0] + qxm[1], qxm[0] + qxp[1], qxm[0] + qxm[1]];
+                let sq2 = [q2p[0] + q2p[1], q2p[0] + q2m[1], q2m[0] + q2p[1], q2m[0] + q2m[1]];
+                for k in 0..4 {
+                    if sq2[k] > 0.0 && sqx[k] * sqx[k] > best * sq2[k] {
+                        scale = sqx[k] / sq2[k];
+                        best = scale * sqx[k];
+                        (b1, b2, bk) = (i1, i2, k);
+                    }
+                }
+            }
+        }
+        if b1 == usize::MAX || bk == usize::MAX {
+            continue;
+        }
+        let mut levels = [0i32; 16];
+        for (j, &i) in order.iter().enumerate() {
+            levels[i] = if j < b1 {
+                0
+            } else if j < b2 {
+                1
+            } else {
+                2
+            };
+        }
+        if scale < 0.0 {
+            levels = levels.map(|l| 2 - l);
+            scale = -scale;
+            bk = 3 - bk;
+        }
+        let mut index = [0usize; 2];
+        let mut on = true;
+        for k in 0..2 {
+            let r = 8 * k..8 * k + 8;
+            let (gi, o) = iq1_group(g, &levels[r.clone()], &xb[r.clone()], &w[r], scale, xxs(k, bk));
+            index[k] = gi;
+            on &= o;
+        }
+        if !on {
+            let (mut sqx, mut sq2) = (0.0f32, 0.0f32);
+            for k in 0..2 {
+                let xx = xxs(k, bk);
+                for (j, &l) in g.points[index[k]].iter().enumerate() {
+                    let q = xx[usize::from(l)];
+                    sqx += w[8 * k + j] * q * xb[8 * k + j];
+                    sq2 += w[8 * k + j] * q * q;
+                }
+            }
+            if sqx > 0.0 && sq2 > 0.0 {
+                scale = sqx / sq2;
+            }
+        }
+        qs[2 * ib] = index[0] as u8;
+        qs[2 * ib + 1] = index[1] as u8;
+        qh[ib] = ((index[0] >> 8) | ((index[1] >> 8) << 4)) as u8;
+        scales[ib] = scale;
+        shifts[ib] = bk;
+        max_scale = if max_scale > scale { max_scale } else { scale };
+    }
+    let mut b = [0u8; 56];
+    if max_scale == 0.0 {
+        b[..32].copy_from_slice(&qs);
+        b[32..48].copy_from_slice(&qh);
+        return b;
+    }
+    let mut d = max_scale / 15.0;
+    let idd = 1.0 / d;
+    let (mut sqx, mut sq2) = (0.0f32, 0.0f32);
+    for ib in 0..16 {
+        let l = clamp(nearest_int(0.5 * (idd * scales[ib] - 1.0)), 0, 7);
+        sc[ib / 4] |= (l as u16) << (3 * (ib % 4));
+        qh[ib] |= MASKS[shifts[ib]];
+        let xb = &x[16 * ib..16 * ib + 16];
+        let w = weights(ib);
+        for k in 0..2 {
+            let xx = xxs(k, shifts[ib]);
+            let gi = usize::from(qs[2 * ib + k]) + ((usize::from(qh[ib]) << (8 - 4 * k)) & 0x700);
+            for (j, &lv) in g.points[gi].iter().enumerate() {
+                let q = xx[usize::from(lv)] * (2 * l + 1) as f32;
+                sqx += w[8 * k + j] * q * xb[8 * k + j];
+                sq2 += w[8 * k + j] * q * q;
+            }
+        }
+    }
+    if sq2 > 0.0 {
+        d = sqx / sq2;
+    }
+    let s16 = u16::from_le_bytes(pack_f16(d * 1.1125));
+    sc[0] |= (s16 & 0x000F) << 12;
+    sc[1] |= (s16 & 0x00F0) << 8;
+    sc[2] |= (s16 & 0x0F00) << 4;
+    sc[3] |= s16 & 0xF000;
+    b[..32].copy_from_slice(&qs);
+    b[32..48].copy_from_slice(&qh);
+    for (i, v) in sc.iter().enumerate() {
+        b[48 + 2 * i..50 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+/// IQ1_M with an importance matrix (`quantize_iq1_m(..., quant_weights)`): [`iq1_m`] with the weights
+/// `qw sqrtf(sigma2 + x^2)` in place of `x^2`.
+pub fn iq1_m_weighted(x: &[f32; 256], qw: &[f32; 256]) -> [u8; 56] {
+    iq1_m_impl(x, Some(qw))
+}
+
+/// IQ1_M without an importance matrix (`quantize_iq1_m(..., NULL)`: weights `x^2`), what llama-quantize writes for an
+/// IQ1_M tensor its matrix has no entry for.
+pub fn iq1_m(x: &[f32; 256]) -> [u8; 56] {
+    iq1_m_impl(x, None)
 }
 
 #[cfg(test)]
