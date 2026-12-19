@@ -110,8 +110,7 @@ multiplied, and how each block is scaled. So is the rest:
 - **How it is computed.** Decoding blocks in registers, eight weight rows at a time against four tokens, or for
   one token a block decoded and summed in one step: none of it changes a bit of the result.
 - **The formats with no integer kernel here.** Q1_0 and Q2_0 multiply the packed activations, decoded back, with the
-  decoded weights: the same terms, summed in another order. Q4_1 and Q5_1, whose packing (Q8_1) is not
-  implemented, take the exact product.
+  decoded weights: the same terms, summed in another order.
 
 For F32 and F16 weights nothing is packed, and for BF16 the activations are rounded to bfloat16: the fast product
 is then the exact one, of those activations.

@@ -31,9 +31,9 @@ use crate::{packed, pool};
 ///   exactly. The packing moves each product by a fraction of a percent. The order of the per-block float
 ///   steps is fixed here (`packed`), so every CPU gives the same bits.
 ///
-/// On the CPU the fast mode has integer products for every format of [`packed::kernel_packing`]; Q1_0 and Q2_0
-/// multiply the packed activations, decoded, with the decoded weights; Q4_1 and Q5_1, whose packing
-/// (Q8_1) is not implemented, are multiplied exactly ([`FastCpu`]). This library has no GPU code: the mode is
+/// On the CPU the fast mode has integer products for every format of [`packed::kernel_packing`], Q4_1 and Q5_1
+/// among them (Q8_1 packing); Q1_0 and Q2_0 multiply the packed activations, decoded, with the decoded weights
+/// ([`FastCpu`]). This library has no GPU code: the mode is
 /// defined here for a runtime that has both (tenslib's GPU kernels follow these definitions where they can).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Precision {
@@ -67,7 +67,7 @@ pub enum FastCpu {
     Dequantised(Packing),
     /// The activations rounded to bfloat16, then the exact product.
     Bf16,
-    /// No packing (F32, F16), or none implemented (Q4_1, Q5_1): the exact product.
+    /// No packing (F32, F16): the exact product.
     Exact,
 }
 
@@ -274,7 +274,7 @@ pub fn group_products(x: &[f32], n: usize, parts: &[(StoredRows<'_>, Precision)]
     let packed_input =
         |packing: Packing| fast.contains(&FastCpu::Integer(packing)).then(|| PackedRows::pack(x, n, cols, packing));
     if fast.iter().all(|f| matches!(f, FastCpu::Integer(_))) && !parts.is_empty() {
-        let (q8_0, q8k) = (packed_input(Packing::Q8_0), packed_input(Packing::Q8K));
+        let (q8_0, q8k, q8_1) = (packed_input(Packing::Q8_0), packed_input(Packing::Q8K), packed_input(Packing::Q8_1));
         packed_products(n, total, |first, out| {
             // A run of rows can cross from one part into the next.
             let mut done = 0;
@@ -283,6 +283,7 @@ pub fn group_products(x: &[f32], n: usize, parts: &[(StoredRows<'_>, Precision)]
                 let take = (w.rows() - row).min(out.len() / n - done);
                 let input = match w.fast_cpu() {
                     FastCpu::Integer(Packing::Q8_0) => q8_0.as_ref(),
+                    FastCpu::Integer(Packing::Q8_1) => q8_1.as_ref(),
                     _ => q8k.as_ref(),
                 };
                 let input = input.ok_or_else(|| Error::Unsupported {

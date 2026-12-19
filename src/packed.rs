@@ -10,6 +10,7 @@
 //!                                        |  read by every product of x with weights of that packing
 //!   weight rows: Q4_0, Q5_0, Q8_0, ------+--> products --> out[r * n + t]
 //!                MXFP4, NVFP4, IQ4_NL (Q8_0 packing),
+//!                Q4_1, Q5_1 (Q8_1),
 //!                Q4_K, Q5_K, Q6_K, Q2_K,
 //!                Q3_K, IQ4_XS, the IQ3, IQ2,
 //!                IQ1 and TQ formats (Q8_K)
@@ -29,6 +30,8 @@
 //!   NVFP4, each sub-block of 16:                        w = KVALUES_FP4[q], dw = ue4m3_half(d[s]), and da the
 //!                                                       scale of the packed block of 32 that holds the sub-block
 //!                                         y = fma(dw * da, I, y)
+//!   Q4_1, Q5_1, each block of 32:         I = sum q*a   q the code (0 to 15, 0 to 31), the weight being dw q + mw
+//!                                         y = fma(dw * da, I, fma(mw, sa, y))   sa the packed block's Q8_1 sum
 //!   Q4_K, Q5_K, each block of 256:        I = sum over the 8 sub-blocks s of sc[s] * sum q*a
 //!                                         M = sum over s of m[s] * sum a
 //!                                         y = fma(da, fma(d, I, -(dmin * M)), y)
@@ -112,8 +115,7 @@
 //!   codes up in a table of signed bytes, are computed as Q8_0's signed values are (one token against 2048 x 2048
 //!   MXFP4 weights on the i7-10700K: 12 -> 94 billion products a second; 64 tokens 121 -> 264; an M6 59 -> 167 and
 //!   137 -> 460).
-//! - Q4_1 and Q5_1 (Q8_1 packing): [`crate::linear`] computes their exact product. Every format of the Q8_0 and
-//!   Q8_K packings has integer products here.
+//! - The 8-bit matrix instruction (NEON's SMMLA) for Q4_1 and Q5_1: several tokens take the dot-product way.
 //! - x86-64 without AVX2 and FMA, and other processors: [`product_reference`], correct and slow.
 
 use super::packing::{PackedRows, Packing};
@@ -146,6 +148,7 @@ pub fn kernel_packing(dtype: DTypeId) -> Option<Packing> {
         | DTypeId::GgmlIq1M
         | DTypeId::GgmlTq1_0
         | DTypeId::GgmlTq2_0 => Some(Packing::Q8K),
+        DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => Some(Packing::Q8_1),
         _ => None,
     }
 }
@@ -155,6 +158,8 @@ fn block_bytes(dtype: DTypeId) -> usize {
     match dtype {
         DTypeId::GgmlQ4_0 => 18,
         DTypeId::GgmlQ5_0 => 22,
+        DTypeId::GgmlQ4_1 => 20,
+        DTypeId::GgmlQ5_1 => 24,
         DTypeId::GgmlQ8_0 => 34,
         DTypeId::GgmlMxfp4 => 17,
         DTypeId::GgmlNvfp4 => 36,
@@ -254,6 +259,14 @@ pub fn product_reference(dtype: DTypeId, row: &[u8], input: &PackedRows, t: usiz
     let (a, da, _) = input.row(t);
     let mut y = 0.0f32;
     match dtype {
+        DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => {
+            let sa = input.q8_1_sums(t);
+            for (b, blk) in row.chunks_exact(block_bytes(dtype)).enumerate() {
+                let (dw, mw, q) = min_block(dtype, blk);
+                let i: i32 = q.iter().zip(&a[32 * b..32 * b + 32]).map(|(&q, &a)| q * i32::from(a)).sum();
+                y = (dw * da[b]).mul_add(i as f32, mw.mul_add(sa[b], y));
+            }
+        }
         DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlMxfp4 | DTypeId::GgmlIq4Nl => {
             let blocks: Vec<(f32, [i32; 32])> =
                 row.chunks_exact(block_bytes(dtype)).map(|b| legacy_block(dtype, b)).collect();
@@ -423,6 +436,33 @@ fn legacy_block(dtype: DTypeId, b: &[u8]) -> (f32, [i32; 32]) {
     (f16_at(b, 0), w)
 }
 
+/// A block of Q4_1 or Q5_1 as integers: its scale `dw`, its minimum `mw`, and its codes in element order, value j
+/// being `dw * q[j] + mw`.
+///
+/// The Q4_1, Q5_1 layout (as `quant::legacy` reads them): the f16 `d` and `m`, then Q4_1 16 code bytes,
+/// `qs[j] & 0x0F` for element j and `qs[j] >> 4` for j + 16; Q5_1 the 32 fifth bits `qh` (bit j and bit j + 16)
+/// before its 16 code bytes.
+pub(crate) fn min_block(dtype: DTypeId, b: &[u8]) -> (f32, f32, [i32; 32]) {
+    let mut q = [0i32; 32];
+    match dtype {
+        DTypeId::GgmlQ4_1 => {
+            for j in 0..16 {
+                q[j] = i32::from(b[4 + j] & 0x0F);
+                q[j + 16] = i32::from(b[4 + j] >> 4);
+            }
+        }
+        DTypeId::GgmlQ5_1 => {
+            let qh = u32_at(b, 4);
+            for j in 0..16 {
+                q[j] = (u32::from(b[8 + j] & 0x0F) | (((qh >> j) & 1) << 4)) as i32;
+                q[j + 16] = (u32::from(b[8 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) as i32;
+            }
+        }
+        _ => unreachable!("not a 32-value format with minimums"),
+    }
+    (f16_at(b, 0), f16_at(b, 2), q)
+}
+
 /// A block of Q4_K or Q5_K as integers: `d`, `dmin`, the 8 sub-block scales and minimums, and the 256
 /// codes in element order, value i being `d * sc[i / 32] * q[i] - dmin * m[i / 32]`.
 ///
@@ -499,6 +539,8 @@ mod x86 {
             dtype,
             DTypeId::GgmlQ4_0
                 | DTypeId::GgmlQ5_0
+                | DTypeId::GgmlQ4_1
+                | DTypeId::GgmlQ5_1
                 | DTypeId::GgmlQ8_0
                 | DTypeId::GgmlQ4K
                 | DTypeId::GgmlQ5K
@@ -542,7 +584,7 @@ mod x86 {
         codes: Vec<__m256i>,
         /// Per block, the rows' scales: `dw`, or a K format's `d`.
         d: Vec<__m256>,
-        /// Per block of Q4_K and Q5_K, the rows' `dmin`.
+        /// Per block of Q4_K and Q5_K, the rows' `dmin`; of Q4_1 and Q5_1, their minimums `mw`.
         dmin: Vec<__m256>,
         /// Per sub-block of a K format, the rows' scales, each twice as two 16-bit values (for vpmaddwd).
         sc: Vec<__m256i>,
@@ -586,6 +628,8 @@ mod x86 {
                 let y = match dtype {
                     DTypeId::GgmlQ4_0 => one_legacy::<18, 8>(group, input),
                     DTypeId::GgmlQ5_0 => one_legacy::<22, 16>(group, input),
+                    DTypeId::GgmlQ4_1 => one_min::<false>(group, input),
+                    DTypeId::GgmlQ5_1 => one_min::<true>(group, input),
                     DTypeId::GgmlQ8_0 => one_legacy::<34, 0>(group, input),
                     DTypeId::GgmlIq4Nl => one_table::<false>(group, input),
                     DTypeId::GgmlMxfp4 => one_table::<true>(group, input),
@@ -647,6 +691,8 @@ mod x86 {
         match dtype {
             DTypeId::GgmlQ4_0 => legacy::<T, 8, 8, false>(g, input, t0),
             DTypeId::GgmlQ5_0 => legacy::<T, 4, 16, false>(g, input, t0),
+            DTypeId::GgmlQ4_1 => legacy_min::<T, 8>(g, input, t0),
+            DTypeId::GgmlQ5_1 => legacy_min::<T, 4>(g, input, t0),
             // The table formats' values are signed bytes, as Q8_0's are.
             DTypeId::GgmlQ8_0 | DTypeId::GgmlIq4Nl | DTypeId::GgmlMxfp4 => legacy::<T, 1, 0, true>(g, input, t0),
             DTypeId::GgmlNvfp4 => nvfp4::<T>(g, input, t0),
@@ -739,6 +785,48 @@ mod x86 {
                 }
                 let s = _mm256_mul_ps(g.d[b], _mm256_set1_ps(da[b]));
                 y[i] = _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(sum), y[i]);
+            }
+        }
+        y
+    }
+
+    /// Q4_1 and Q5_1: per block, the integer sum of each row's codes times the packed values, as [`legacy`] takes it
+    /// for Q4_0 and Q5_0 (kept in 16 bits for `STEPS` steps of four values), then `y = fma(dw * da, I, fma(mw, sa,
+    /// y))` with the row's minimum `mw` (`Group::dmin`) and the packed block's Q8_1 sum `sa`.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,fma")]
+    fn legacy_min<const T: usize, const STEPS: usize>(g: &Group, input: &PackedRows, t0: usize) -> [__m256; T] {
+        let mut rows: [(&[i8], &[f32], &[f32]); T] = [(&[], &[], &[]); T];
+        for (i, row) in rows.iter_mut().enumerate() {
+            let (a, da, _) = input.row(t0 + i);
+            *row = (a, da, input.q8_1_sums(t0 + i));
+        }
+        let ones = _mm256_set1_epi16(1);
+        let mut y = [_mm256_setzero_ps(); T];
+        for b in 0..input.cols() / 32 {
+            let codes: &[__m256i; 8] = g.codes[8 * b..8 * b + 8].try_into().expect("8 registers");
+            let mut a: [&[i8; 32]; T] = [&[0; 32]; T];
+            for i in 0..T {
+                a[i] = run(rows[i].0, 32 * b);
+            }
+            let mut sums = [_mm256_setzero_si256(); T];
+            for (p, part) in codes.as_chunks::<STEPS>().0.iter().enumerate() {
+                let mut short = [_mm256_setzero_si256(); T];
+                for (j, &w) in part.iter().enumerate() {
+                    let k = p * STEPS + j;
+                    for i in 0..T {
+                        short[i] = _mm256_add_epi16(short[i], _mm256_maddubs_epi16(w, spread(a[i], 4 * k)));
+                    }
+                }
+                for i in 0..T {
+                    sums[i] = _mm256_add_epi32(sums[i], _mm256_madd_epi16(short[i], ones));
+                }
+            }
+            for i in 0..T {
+                let (_, da, sa) = rows[i];
+                let s = _mm256_mul_ps(g.d[b], _mm256_set1_ps(da[b]));
+                let with_min = _mm256_fmadd_ps(g.dmin[b], _mm256_set1_ps(sa[b]), y[i]);
+                y[i] = _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(sums[i]), with_min);
             }
         }
         y
@@ -1132,6 +1220,38 @@ mod x86 {
         y
     }
 
+    /// One token with eight rows of Q4_1 (`FIVE` false) or Q5_1: each row's block decoded into a register of codes
+    /// and multiplied with the packed block, the eight rows' sums added across lanes, then [`legacy_min`]'s float
+    /// steps.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    fn one_min<const FIVE: bool>(rows: [&[u8]; ROWS], input: &PackedRows) -> __m256 {
+        let bytes = if FIVE { 24 } else { 20 };
+        let (a, da, _) = input.row(0);
+        let sa = input.q8_1_sums(0);
+        let ones = _mm256_set1_epi16(1);
+        let mut y = _mm256_setzero_ps();
+        for b in 0..input.cols() / 32 {
+            let blk: [&[u8]; ROWS] = rows8!(|r| &rows[r][b * bytes..(b + 1) * bytes]);
+            let a = run(a, 32 * b);
+            // SAFETY: `a` is 32 readable bytes; the load needs no alignment.
+            let a = unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+            let p = rows8!(|r| {
+                let codes = if FIVE {
+                    _mm256_or_si256(nibbles_wide(blk[r], 8), fifth_bits(super::u32_at(blk[r], 4)))
+                } else {
+                    nibbles_wide(blk[r], 4)
+                };
+                _mm256_madd_epi16(_mm256_maddubs_epi16(codes, a), ones)
+            });
+            let sum = sum_lanes(p);
+            let s = _mm256_mul_ps(halves(blk, 0), _mm256_set1_ps(da[b]));
+            let with_min = _mm256_fmadd_ps(halves(blk, 2), _mm256_set1_ps(sa[b]), y);
+            y = _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(sum), with_min);
+        }
+        y
+    }
+
     /// The scales and minimums of a Q4_K or Q5_K block (its 12 bytes from 4), as sixteen 16-bit values:
     /// the 8 scales, then the 8 minimums. The same bits as `scale_min_k4` for each sub-block, taken four at
     /// a time from the three 32-bit words.
@@ -1395,6 +1515,15 @@ mod x86 {
                         self.codes.extend(transpose(codes));
                         self.d.push(lanes_ps(rows8!(|r| f16_at(blk[r], 0))));
                     }
+                    DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => {
+                        let codes = rows8!(|r| match dtype {
+                            DTypeId::GgmlQ4_1 => nibbles(blk[r], 4),
+                            _ => _mm256_or_si256(nibbles(blk[r], 8), fifth_bits(super::u32_at(blk[r], 4))),
+                        });
+                        self.codes.extend(transpose(codes));
+                        self.d.push(lanes_ps(rows8!(|r| f16_at(blk[r], 0))));
+                        self.dmin.push(lanes_ps(rows8!(|r| f16_at(blk[r], 2))));
+                    }
                     DTypeId::GgmlIq4Nl => {
                         let (table, at, _) = table_format::<false>();
                         self.codes.extend(transpose(rows8!(|r| table_values(table, nibbles(blk[r], at)))));
@@ -1594,7 +1723,7 @@ mod tests {
                 continue;
             }
             let at: &[usize] = match dtype {
-                DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => &[0, 2],
+                DTypeId::GgmlQ4K | DTypeId::GgmlQ5K | DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => &[0, 2],
                 DTypeId::GgmlQ6K => &[208],
                 DTypeId::GgmlQ3K => &[108],
                 DTypeId::GgmlQ2K => &[80, 82],
@@ -1609,9 +1738,11 @@ mod tests {
         bytes
     }
 
-    const FORMATS: [DTypeId; 21] = [
+    const FORMATS: [DTypeId; 23] = [
         DTypeId::GgmlQ4_0,
         DTypeId::GgmlQ5_0,
+        DTypeId::GgmlQ4_1,
+        DTypeId::GgmlQ5_1,
         DTypeId::GgmlQ8_0,
         DTypeId::GgmlQ4K,
         DTypeId::GgmlQ5K,
@@ -1651,6 +1782,10 @@ mod tests {
                 DTypeId::GgmlNvfp4 => {
                     let (d, w) = crate::quant::codes::nvfp4_block(&bytes);
                     (0..64).map(|i| f32::from(w[i]) * d[i / 16]).collect()
+                }
+                DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => {
+                    let (d, m, q) = min_block(dtype, &bytes);
+                    q.iter().map(|&q| q as f32 * d + m).collect()
                 }
                 DTypeId::GgmlQ4K | DTypeId::GgmlQ5K => {
                     let (d, dmin, sc, m, q) = k4_block(dtype, &bytes);
@@ -1706,9 +1841,30 @@ mod tests {
                     (0..cols).map(|c| f64::from(w[r * cols + c]) * f64::from(a[t * cols + c])).sum::<f64>().abs()
                 })
                 .fold(0.0f64, f64::max);
+            // Q4_1 and Q5_1: the minimum's term multiplies the packed block's sum `s`, which Q8_1 holds in f16, not
+            // the sum of the values the packed block stands for.
+            let with_min = |r: usize, t: usize| -> f64 {
+                let row = &bytes[r * (bytes.len() / rows)..(r + 1) * (bytes.len() / rows)];
+                let (qa, da, _) = input.row(t);
+                let sa = input.q8_1_sums(t);
+                row.chunks_exact(block_bytes(dtype))
+                    .enumerate()
+                    .map(|(b, blk)| {
+                        let (dw, mw, q) = min_block(dtype, blk);
+                        let i: i64 =
+                            q.iter().zip(&qa[32 * b..32 * b + 32]).map(|(&q, &a)| i64::from(q) * i64::from(a)).sum();
+                        f64::from(dw) * f64::from(da[b]) * i as f64 + f64::from(mw) * f64::from(sa[b])
+                    })
+                    .sum()
+            };
+            let minimums = matches!(dtype, DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1);
             for r in 0..rows {
                 for t in 0..n {
-                    let want: f64 = (0..cols).map(|c| f64::from(w[r * cols + c]) * f64::from(a[t * cols + c])).sum();
+                    let want: f64 = if minimums {
+                        with_min(r, t)
+                    } else {
+                        (0..cols).map(|c| f64::from(w[r * cols + c]) * f64::from(a[t * cols + c])).sum()
+                    };
                     let got = f64::from(out[r * n + t]);
                     assert!((got - want).abs() <= 1e-6 * largest, "{dtype:?} row {r} token {t}: {got} against {want}");
                 }
@@ -1751,7 +1907,9 @@ mod tests {
                 unsafe { arm::products_dotprod(dtype, &bytes, row_bytes, &input, &mut out) };
                 assert_eq!(bits(&out), want, "{dtype:?}, {n} tokens, with the dot-product instruction");
             }
-            if std::arch::is_aarch64_feature_detected!("i8mm") {
+            // The matrix kernel does not take Q4_1 and Q5_1 (`arm::products` sends them the dot-product way).
+            let minimums = matches!(dtype, DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1);
+            if std::arch::is_aarch64_feature_detected!("i8mm") && !minimums {
                 out.fill(0.0);
                 // SAFETY: the CPU has the matrix instructions (just checked).
                 unsafe { arm::tiles::products(dtype, &bytes, row_bytes, &input, &mut out) };

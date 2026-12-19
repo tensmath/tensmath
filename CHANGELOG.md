@@ -1,5 +1,18 @@
 # Changes
 
+## 0.2.0
+
+- Q4_1 and Q5_1 in the fast mode's integer products. Their activations are packed as llama.cpp's CPU packs them,
+  Q8_1: Q8_0's values and scale and each block's f16 sum `s`. Per block, `I = sum q*a` over the unsigned codes, then
+  `y = fma(dw * da, I, fma(mw, sa, y))` with the block's minimum `mw`. They were the exact product, so their fast
+  results change. AVX2 and NEON kernels (NEON's 8-bit matrix instruction does not take them; several tokens take the
+  dot-product way).
+- Breaking: `packing::Packing` has a third variant, `Q8_1`; `packing::vec_dot_packing` gives it for Q4_1 and Q5_1, and
+  `packed::kernel_packing` too. `packing::quantize_row_q8_1` and `PackedQ8_1` write it; `PackedRows::q8_1_sums` gives
+  a packed row's block sums.
+- `tests/ggml_packing_oracle.rs`: the three packings against libggml-base's reference packings, byte for byte
+  (`tools/make_ggml_packing_fixture.py`).
+
 ## 0.1.4
 
 - The four formats that exist only with an importance matrix: IQ2_XXS, IQ2_XS, IQ1_S and IQ1_M, written by

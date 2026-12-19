@@ -1,6 +1,7 @@
 //! The fast mode's products with NEON (AArch64), for the formats model files are mostly made of: Q4_0, Q5_0, Q8_0,
-//! Q4_K, Q5_K and Q6_K, and the two that look 4-bit codes up in a table, IQ4_NL and MXFP4. The other formats go
-//! through `super::signed`.
+//! Q4_1, Q5_1, Q4_K, Q5_K and Q6_K, and the two that look 4-bit codes up in a table, IQ4_NL and MXFP4. The other
+//! formats go through `super::signed`. Q4_1 and Q5_1 take the dot-product way for several tokens too (`tiles` does
+//! not take them).
 //!
 //! The definition (`super`'s header) says which sums are integers: within a block, `sum w*a` over a sub-block is exact
 //! in any order, so it is taken sixteen products at a time; the few float32 steps of a block (`fma(dw * da, I, y)`
@@ -25,6 +26,8 @@ pub(super) fn covers(dtype: DTypeId) -> bool {
         dtype,
         DTypeId::GgmlQ4_0
             | DTypeId::GgmlQ5_0
+            | DTypeId::GgmlQ4_1
+            | DTypeId::GgmlQ5_1
             | DTypeId::GgmlQ8_0
             | DTypeId::GgmlQ4K
             | DTypeId::GgmlQ5K
@@ -91,7 +94,8 @@ fn table_codes(dtype: DTypeId, blk: &[u8]) -> (int8x16_t, int8x16_t) {
 ///
 /// The CPU must support NEON.
 pub(super) unsafe fn products(dtype: DTypeId, bytes: &[u8], row_bytes: usize, input: &PackedRows, out: &mut [f32]) {
-    if input.n() > 1 && std::arch::is_aarch64_feature_detected!("i8mm") {
+    let minimums = matches!(dtype, DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1);
+    if input.n() > 1 && !minimums && std::arch::is_aarch64_feature_detected!("i8mm") {
         // SAFETY: the CPU has NEON (the caller's promise) and the matrix instructions (just checked).
         unsafe { tiles::products(dtype, bytes, row_bytes, input, out) }
     } else if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -260,6 +264,27 @@ macro_rules! define_products {
                                 let (q, a) = (&codes[32 * b..32 * b + 32], &a[32 * b..32 * b + 32]);
                                 let i = vaddvq_s32($dot16(&a[16..], &q[16..], $dot16(a, q, vdupq_n_s32(0))));
                                 y = (dw * da).mul_add(i as f32, y);
+                            }
+                            out[r * n + t] = y;
+                        }
+                    }
+                }
+                DTypeId::GgmlQ4_1 | DTypeId::GgmlQ5_1 => {
+                    // Each block's scale and minimum; the codes are the unsigned q.
+                    let (mut dw, mut mw) = (vec![0.0f32; cols / 32], vec![0.0f32; cols / 32]);
+                    for (r, row) in bytes.chunks_exact(row_bytes).enumerate() {
+                        for (b, blk) in row.chunks_exact(unit).enumerate() {
+                            (dw[b], mw[b]) = (f16_at(blk, 0), f16_at(blk, 2));
+                            min_codes(dtype, blk, (&mut codes[32 * b..32 * b + 32]).try_into().expect("32 codes"));
+                        }
+                        for t in 0..n {
+                            let (a, da, _) = input.row(t);
+                            let sa = input.q8_1_sums(t);
+                            let mut y = 0.0f32;
+                            for b in 0..cols / 32 {
+                                let (q, a) = (&codes[32 * b..32 * b + 32], &a[32 * b..32 * b + 32]);
+                                let i = vaddvq_s32($dot16(&a[16..], &q[16..], $dot16(a, q, vdupq_n_s32(0))));
+                                y = (dw[b] * da[b]).mul_add(i as f32, mw[b].mul_add(sa[b], y));
                             }
                             out[r * n + t] = y;
                         }
@@ -464,6 +489,28 @@ fn legacy_codes(dtype: DTypeId, b: &[u8], out: &mut [i8; 32]) {
             store16(out, 16, last);
         }
         _ => unreachable!("not a 32-value format computed here"),
+    }
+}
+
+/// The 32 codes of a block of Q4_1 or Q5_1, as `super::min_block` gives them (unsigned, below 16 or 32, so a signed
+/// byte holds each): the low nibbles are values 0..16, the high nibbles 16..32, Q5_1's fifth bits from `qh`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn min_codes(dtype: DTypeId, b: &[u8], out: &mut [i8; 32]) {
+    match dtype {
+        DTypeId::GgmlQ4_1 => {
+            let (low, high) = nibbles(load16(b, 4));
+            store16(out, 0, vreinterpretq_s8_u8(low));
+            store16(out, 16, vreinterpretq_s8_u8(high));
+        }
+        DTypeId::GgmlQ5_1 => {
+            let qh = u32_at(b, 4);
+            let (low, high) = nibbles(load16(b, 8));
+            let code = |n: uint8x16_t, fifth: u16| vreinterpretq_s8_u8(vorrq_u8(n, spread_bits(fifth, 0x10)));
+            store16(out, 0, code(low, qh as u16));
+            store16(out, 16, code(high, (qh >> 16) as u16));
+        }
+        _ => unreachable!("not a 32-value format with minimums"),
     }
 }
 

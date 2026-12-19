@@ -11,7 +11,8 @@
 //!     formats)
 //!   BF16 weights                               ->  each value rounded to bfloat16       round_bf16
 //!   F32, F16 weights                           ->  nothing: the exact product
-//!   Q4_1, Q5_1 weights                         ->  Q8_1, not implemented: the exact product
+//!   Q4_1, Q5_1 weights                         ->  Q8_1: Q8_0's blocks and scale, and each        quantize_row_q8_1 ("ref")
+//!                                                   block's f16 sum s
 //! ```
 //!
 //! This file packs the activations, and keeps the packed rows of a product together with the block sums the products
@@ -19,7 +20,8 @@
 //! (tenslib's CUDA kernels are tested against this file), and its products "sum integer products per block and scale by
 //! the weight's and the row's block scales in float32" as [`crate::packed`] does.
 //!
-//! For Q8_0 the reference packing (multiply by 1 / d, round half away from zero) is the one used, on every device.
+//! For Q8_0 and Q8_1 the reference packing (multiply by 1 / d, round half away from zero) is the one used, on every
+//! device.
 
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_0_ref, quantize_row_q8_K_ref (ggml-cpu's
 // quantize_row_q8_0 and quantize_row_q8_K). llama.cpp's AVX2 build multiplies by 127 / max and rounds half to even,
@@ -34,26 +36,28 @@ pub enum Packing {
     Q8_0,
     /// Blocks of 256 with an f32 scale: for the K, IQ and TQ formats.
     Q8K,
+    /// Q8_0's blocks of 32 and their f16 scale, with each block's sum `s` (the f16 form of the sum of its values times
+    /// the unrounded scale): for Q4_1 and Q5_1, whose minimums multiply it.
+    Q8_1,
 }
 
 impl Packing {
     /// Values per block.
     pub fn block(self) -> usize {
         match self {
-            Packing::Q8_0 => Q8_0_BLOCK,
+            Packing::Q8_0 | Packing::Q8_1 => Q8_0_BLOCK,
             Packing::Q8K => Q8_K_BLOCK,
         }
     }
 }
 
-/// The packing of the activations of a product with `dtype` weights, where it is Q8_0 or Q8_K.
+/// The packing of the activations of a product with `dtype` weights, where it is Q8_0, Q8_K or Q8_1.
 ///
 /// By the weights' format: "Q1_0", "Q2_0", "Q4_0",
 /// "Q5_0", "Q8_0", "MXFP4", "NVFP4", "IQ4_NL" give "Q8_0"; "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
 /// "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "TQ1_0", "TQ2_0" give
-/// "Q8_K". `None` for every other type: F32, F16 and F8_E4M3 pack nothing, BF16 rounds instead
-/// ([`round_bf16`]), Q4_1 and Q5_1 give Q8_1, which is not implemented here, and Q8_1 and Q8_K are
-/// packing types, never weights.
+/// "Q8_K"; "Q4_1" and "Q5_1" give "Q8_1". `None` for every other type: F32, F16 and F8_E4M3 pack nothing, BF16
+/// rounds instead ([`round_bf16`]), and Q8_1 and Q8_K are packing types, never weights.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-cpu/ggml-cpu.c type_traits_cpu[...].vec_dot_type
 pub fn vec_dot_packing(dtype: DTypeId) -> Option<Packing> {
     use DTypeId::*;
@@ -61,6 +65,7 @@ pub fn vec_dot_packing(dtype: DTypeId) -> Option<Packing> {
         GgmlQ1_0 | GgmlQ2_0 | GgmlQ4_0 | GgmlQ5_0 | GgmlQ8_0 | GgmlMxfp4 | GgmlNvfp4 | GgmlIq4Nl => Some(Packing::Q8_0),
         GgmlQ2K | GgmlQ3K | GgmlQ4K | GgmlQ5K | GgmlQ6K | GgmlIq1S | GgmlIq1M | GgmlIq2Xxs | GgmlIq2Xs | GgmlIq2S
         | GgmlIq3Xxs | GgmlIq3S | GgmlIq4Xs | GgmlTq1_0 | GgmlTq2_0 => Some(Packing::Q8K),
+        GgmlQ4_1 | GgmlQ5_1 => Some(Packing::Q8_1),
         _ => None,
     }
 }
@@ -166,6 +171,49 @@ pub fn quantize_row_q8_k(x: &[f32]) -> PackedQ8K {
         out.d.push(1.0 / iscale);
     }
     out
+}
+
+/// One row packed as Q8_1: Q8_0's scales and values, and per block its sum `s`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedQ8_1 {
+    /// One per block: the f32 value of the scale's f16 form, as Q8_0's.
+    pub d: Vec<f32>,
+    /// One per block: the f32 value of the f16 form of `fl32(sum * d)`, `sum` the block's 32 values added as
+    /// integers and `d` the unrounded scale.
+    pub s: Vec<f32>,
+    /// `Q8_0_BLOCK` per block.
+    pub qs: Vec<i8>,
+}
+
+/// `quantize_row_q8_1` ("ref"): `x.len()` must be a multiple of 32.
+///
+/// [`quantize_row_q8_0`]'s values and scale (the same steps, the same bytes), and per block `s = f16round(fl32(sum *
+/// d))`, with `sum` the integer sum of the block's 32 values and `d = fl32(amax / 127.0)` before its rounding to f16.
+///
+/// # Panics
+///
+/// If `x.len()` is not a multiple of 32.
+// UPSTREAM llama.cpp a9d9b7e28652 ggml/src/ggml-quants.c quantize_row_q8_1_ref
+pub fn quantize_row_q8_1(x: &[f32]) -> PackedQ8_1 {
+    let p = quantize_row_q8_0(x);
+    q8_1_from(x, p)
+}
+
+/// Q8_1 from the Q8_0 packing of `x`: the block sums added.
+fn q8_1_from(x: &[f32], p: PackedQ8_0) -> PackedQ8_1 {
+    let s = x
+        .as_chunks::<Q8_0_BLOCK>()
+        .0
+        .iter()
+        .zip(p.qs.as_chunks::<Q8_0_BLOCK>().0)
+        .map(|(blk, qs)| {
+            let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let sum: i32 = qs.iter().map(|&q| i32::from(q)).sum();
+            half::f16::from_f32(sum as f32 * d).to_f32()
+        })
+        .collect();
+    PackedQ8_1 { d: p.d, s, qs: p.qs }
 }
 
 /// [`quantize_row_q8_0`], with AVX2 where the CPU has it: the same bytes (`the_fast_packing_is_the_reference`).
@@ -325,16 +373,17 @@ mod x86 {
     }
 }
 
-/// One row's part of [`PackedRows`]: its values, scales and sums.
-type PackedRow = (Vec<i8>, Vec<f32>, Vec<i16>);
+/// One row's part of [`PackedRows`]: its values, scales, sums and Q8_1's block sums.
+type PackedRow = (Vec<i8>, Vec<f32>, Vec<i16>, Vec<f32>);
 
 /// The `n` rows of activations of one product, packed (`n * cols` values, row after row), with the sums
 /// of packed values that the products take whole.
 ///
-/// The sums are those of the packed integers, so they are exact: for Q8_0, one per block (its 32 values,
+/// The sums are those of the packed integers, so they are exact: for Q8_0 and Q8_1, one per block (its 32 values,
 /// which Q4_0's and Q5_0's offsets of 8 and 16 multiply); for Q8_K, per block of 256, the 16 sums of 16
 /// values (GGUF's `bsums`, for Q6_K's offset of 32) and then the 8 sums of 32 (for the minimums of Q4_K and
-/// Q5_K), 24 in all.
+/// Q5_K), 24 in all. Q8_1 also keeps its own block sums `s` in float ([`PackedRows::q8_1_sums`]), which Q4_1's and
+/// Q5_1's minimums multiply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackedRows {
     packing: Packing,
@@ -345,6 +394,8 @@ pub struct PackedRows {
     d: Vec<f32>,
     /// [`Self::SUMS_Q8_0`] or [`Self::SUMS_Q8K`] per block, row after row.
     sums: Vec<i16>,
+    /// Q8_1's `s`, one per block, row after row; empty for the other packings.
+    s: Vec<f32>,
 }
 
 impl PackedRows {
@@ -363,28 +414,32 @@ impl PackedRows {
         assert!(cols.is_multiple_of(block), "rows of {cols} values cannot be packed in blocks of {block}");
         assert_eq!(x.len(), n * cols, "the activations are not {n} rows of {cols}");
         let pack_row = |row: &[f32]| -> PackedRow {
-            let (qs, d) = match packing {
+            let (qs, d, s) = match packing {
                 Packing::Q8_0 => {
                     let p = pack_q8_0(row);
-                    (p.qs, p.d)
+                    (p.qs, p.d, Vec::new())
                 }
                 Packing::Q8K => {
                     let p = pack_q8_k(row);
-                    (p.qs, p.d)
+                    (p.qs, p.d, Vec::new())
+                }
+                Packing::Q8_1 => {
+                    let p = q8_1_from(row, pack_q8_0(row));
+                    (p.qs, p.d, p.s)
                 }
             };
             let sum = |values: &[i8]| values.iter().map(|&q| i16::from(q)).sum::<i16>();
             let mut sums = Vec::with_capacity(cols / block * Self::sums_per_block(packing));
             for blk in qs.chunks_exact(block) {
                 match packing {
-                    Packing::Q8_0 => sums.push(sum(blk)),
+                    Packing::Q8_0 | Packing::Q8_1 => sums.push(sum(blk)),
                     Packing::Q8K => {
                         sums.extend(blk.as_chunks::<16>().0.iter().map(|run| sum(run)));
                         sums.extend(blk.as_chunks::<32>().0.iter().map(|run| sum(run)));
                     }
                 }
             }
-            (qs, d, sums)
+            (qs, d, sums, s)
         };
         let mut rows: Vec<Option<PackedRow>> = vec![None; n];
         if n == 1 {
@@ -401,18 +456,20 @@ impl PackedRows {
             qs: Vec::with_capacity(n * cols),
             d: Vec::with_capacity(n * cols / block),
             sums: Vec::with_capacity(n * cols / block * Self::sums_per_block(packing)),
+            s: Vec::new(),
         };
-        for (qs, d, sums) in rows.into_iter().flatten() {
+        for (qs, d, sums, s) in rows.into_iter().flatten() {
             packed.qs.extend_from_slice(&qs);
             packed.d.extend_from_slice(&d);
             packed.sums.extend_from_slice(&sums);
+            packed.s.extend_from_slice(&s);
         }
         packed
     }
 
     fn sums_per_block(packing: Packing) -> usize {
         match packing {
-            Packing::Q8_0 => Self::SUMS_Q8_0,
+            Packing::Q8_0 | Packing::Q8_1 => Self::SUMS_Q8_0,
             Packing::Q8K => Self::SUMS_Q8K,
         }
     }
@@ -443,7 +500,16 @@ impl PackedRows {
         )
     }
 
-    /// What the packed rows stand for, `d * q` for each value in f32 (the dequantisation of Q8_0 and Q8_K
+    /// Row `t`'s Q8_1 block sums `s` (one per block); empty for the other packings.
+    pub fn q8_1_sums(&self, t: usize) -> &[f32] {
+        if self.packing != Packing::Q8_1 {
+            return &[];
+        }
+        let blocks = self.cols / Q8_0_BLOCK;
+        &self.s[t * blocks..(t + 1) * blocks]
+    }
+
+    /// What the packed rows stand for, `d * q` for each value in f32 (the dequantisation of Q8_0, Q8_1 and Q8_K
     /// in `dtypes`), row after row.
     pub fn values(&self) -> Vec<f32> {
         let block = self.packing.block();
