@@ -121,7 +121,7 @@ pub fn dequant_q8_1(b: &[u8], y: &mut [f32]) {
 /// Two details matter for getting the reference's exact bytes. The value rounded is the f32 product
 /// `x[j] * id`, already rounded to f32, not the exact real product. And the rounding is C's `roundf`
 /// (Rust's [`f32::round`]), not `floor(v + 0.5)`, which gives 1 for 0.49999997, and not round-half-even,
-/// which gives 2 for 2.5. `test-vectors/rounding.json` has a block that tells the three apart.
+/// which gives 2 for 2.5.
 ///
 /// `packing` uses this to quantise activations for Q8_0 dot products; it does not write model files.
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_q8_0_ref
