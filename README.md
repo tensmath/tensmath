@@ -100,7 +100,7 @@ going faster, like doing eight rows of weights against four tokens at once, neve
 
 A few formats are special:
 
-- **Q1_0 and Q2_0** have no whole-number code. The rounded activations are turned back into floats and multiplied with the decoded weights.
+- **Q1_0** has no whole-number code. The rounded activations are turned back into floats and multiplied with the decoded weights.
 - **F32 and F16** aren't rounded, so fast is the same as exact.
 - **BF16** rounds the activations to bfloat16, and does the exact product with those.
 
@@ -116,12 +116,13 @@ They all work on every processor, and they all have some AVX2 (x86-64) and NEON 
 | F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4 | AVX2 and NEON, written by hand | AVX2 and NEON integer kernels (the floats: exact) |
 | NVFP4 | AVX2 and NEON, written by hand | AVX2 and NEON integer kernels, each sub-block of 16 summed apart |
 | Q4_1, Q5_1 | AVX2 and NEON, written by hand | AVX2 and NEON integer kernels |
+| Q2_0 | as Q2_K's row below | AVX2 and NEON integer kernels |
 | Q8_1, Q8_K, F64 | AVX2 and NEON, written by hand | exact |
 | Q2_K, Q3_K, the other eight IQ formats, TQ1_0, TQ2_0 | the block's integers by loops the compiler vectorises (the IQ grids four groups to a register), their scaling in AVX2 and NEON registers | for several rows of activations the first row's kernels, over those integers; for one, AVX2 and NEON integer sums of each block as it is decoded |
-| Q1_0, Q2_0, the PrismML fork's four | as the row above | exact (the fork's), packed activations with decoded weights (Q1_0, Q2_0) |
+| Q1_0, the PrismML fork's four | as the row above | exact (the fork's), packed activations with decoded weights (Q1_0) |
 | the six 8-bit floats (E4M3, E5M2, E8M0 and the FNUZ variants) | each value from a table of the format's 256, into AVX2 and NEON registers | exact |
 
-For one row of activations (writing a reply), the formats in the third and fourth rows run at half to nearly all of the first row's speed. The
+For one row of activations (writing a reply), Q4_1, Q5_1 and the row that starts with Q2_K run at half to nearly all of the first row's speed. The
 IQ1, IQ2 and IQ3 formats are the slowest of those, as their values are looked up in tables. The 8-bit floats run at a quarter to a half.
 
 For many rows (reading a prompt) the decoding is shared. Exact is then as fast as for any format, and fast is about three quarters of the first

@@ -35,6 +35,7 @@ pub(super) fn covers(dtype: DTypeId) -> bool {
             | DTypeId::GgmlIq4Nl
             | DTypeId::GgmlMxfp4
             | DTypeId::GgmlNvfp4
+            | DTypeId::GgmlQ2_0
     )
 }
 
@@ -229,6 +230,20 @@ macro_rules! define_products {
                         *y_out = y;
                     }
                 }
+                DTypeId::GgmlQ2_0 => {
+                    for (row, y_out) in bytes.chunks_exact(row_bytes).zip(out) {
+                        let mut y = 0.0f32;
+                        for (b, blk) in row.chunks_exact(unit).enumerate() {
+                            let (dw, w) = (f16_at(blk, 0), q2_0_values(blk));
+                            for h in 0..2 {
+                                let at = 64 * b + 32 * h;
+                                let i = $mul16($mul16(zero, w[2 * h], packed(at)), w[2 * h + 1], packed(at + 16));
+                                y = (dw * da[2 * b + h]).mul_add(vaddvq_s32(i) as f32, y);
+                            }
+                        }
+                        *y_out = y;
+                    }
+                }
                 _ => return false,
             }
             true
@@ -250,10 +265,20 @@ macro_rules! define_products {
             // A row's integer weights, and what each of its blocks multiplies them by.
             let mut codes = vec![0i8; cols];
             match dtype {
-                DTypeId::GgmlQ4_0 | DTypeId::GgmlQ5_0 | DTypeId::GgmlQ8_0 | DTypeId::GgmlIq4Nl | DTypeId::GgmlMxfp4 => {
+                DTypeId::GgmlQ4_0
+                | DTypeId::GgmlQ5_0
+                | DTypeId::GgmlQ8_0
+                | DTypeId::GgmlIq4Nl
+                | DTypeId::GgmlMxfp4
+                | DTypeId::GgmlQ2_0 => {
                     let mut dw = vec![0.0f32; cols / 32];
                     for (r, row) in bytes.chunks_exact(row_bytes).enumerate() {
                         for (b, blk) in row.chunks_exact(unit).enumerate() {
+                            if dtype == DTypeId::GgmlQ2_0 {
+                                dw[2 * b..2 * b + 2].fill(f16_at(blk, 0));
+                                q2_0_codes(blk, &mut codes[64 * b..64 * b + 64]);
+                                continue;
+                            }
                             dw[b] = legacy_scale(dtype, blk);
                             legacy_codes(dtype, blk, (&mut codes[32 * b..32 * b + 32]).try_into().expect("32 codes"));
                         }
@@ -489,6 +514,28 @@ fn legacy_codes(dtype: DTypeId, b: &[u8], out: &mut [i8; 32]) {
             store16(out, 16, last);
         }
         _ => unreachable!("not a 32-value format computed here"),
+    }
+}
+
+/// The 64 integer weights of a block of Q2_0 (the code less 1; value j's code is bits 2 (j % 4) of byte 2 + j / 4), sixteen a
+/// register: the four codes of each byte taken apart, then brought side by side again by two rounds of zips.
+#[inline]
+#[target_feature(enable = "neon")]
+fn q2_0_values(b: &[u8]) -> [int8x16_t; 4] {
+    let (v, three, one) = (load16(b, 2), vdupq_n_u8(3), vdupq_n_s8(1));
+    let (c0, c1) = (vandq_u8(v, three), vandq_u8(vshrq_n_u8::<2>(v), three));
+    let (c2, c3) = (vandq_u8(vshrq_n_u8::<4>(v), three), vshrq_n_u8::<6>(v));
+    let (even, odd) = ((vzip1q_u8(c0, c2), vzip2q_u8(c0, c2)), (vzip1q_u8(c1, c3), vzip2q_u8(c1, c3)));
+    [vzip1q_u8(even.0, odd.0), vzip2q_u8(even.0, odd.0), vzip1q_u8(even.1, odd.1), vzip2q_u8(even.1, odd.1)]
+        .map(|codes| vsubq_s8(vreinterpretq_s8_u8(codes), one))
+}
+
+/// [`q2_0_values`] stored: two runs of 32, which share the block's scale.
+#[inline]
+#[target_feature(enable = "neon")]
+fn q2_0_codes(b: &[u8], out: &mut [i8]) {
+    for (k, v) in q2_0_values(b).into_iter().enumerate() {
+        store16(out, 16 * k, v);
     }
 }
 

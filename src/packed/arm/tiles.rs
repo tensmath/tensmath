@@ -32,7 +32,9 @@ use std::arch::asm;
 use std::cell::RefCell;
 use std::ops::Range;
 
-use super::{PackedRows, block_bytes, f16_at, k4_codes, legacy_codes, legacy_scale, q6_codes, scale_min_k4};
+use super::{
+    PackedRows, block_bytes, f16_at, k4_codes, legacy_codes, legacy_scale, q2_0_codes, q6_codes, scale_min_k4,
+};
 use crate::dtype::DTypeId;
 
 /// Tokens taken together: with [`SEGMENT`], 16 KiB of packed values, which stay in a first-level cache of 32 KiB
@@ -52,7 +54,7 @@ fn row_block(cols: usize) -> usize {
 /// How a format's blocks are multiplied.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// Q4_0, Q5_0, Q8_0: blocks of 32, `y = fma(dw * da, I, y)`.
+    /// Q4_0, Q5_0, Q8_0: blocks of 32, `y = fma(dw * da, I, y)`; Q2_0, whose block of 64 is two of them with one scale.
     Legacy,
     /// NVFP4: blocks of 32 (two packed blocks to a stored one) in two sub-blocks of 16 with float scales,
     /// `y = fma(dw * da, I, y)` for each.
@@ -245,6 +247,13 @@ impl Scratch {
                         wf[4 + 2 * k..4 + 2 * k + 2].fill(d[2 * half + 1]);
                     }
                     codes[64 * b..64 * b + 64].copy_from_slice(&w);
+                    continue;
+                }
+                if dtype == DTypeId::GgmlQ2_0 {
+                    for half in 0..2 {
+                        self.wf[(p * blocks + 2 * b + half) * floats..][2 * k..2 * k + 2].fill(f16_at(blk, 0));
+                    }
+                    q2_0_codes(blk, &mut codes[64 * b..64 * b + 64]);
                     continue;
                 }
                 // This row's two lanes of the block's float32 values and of sub-block `s`'s scale.

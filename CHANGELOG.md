@@ -1,5 +1,13 @@
 # Changes
 
+## 0.2.1
+
+- Q2_0 in the fast mode's integer products (Q8_0 packing): for each half of a block of 64, `I = sum (q - 1)*a`, then
+  `y = fma(dw * da, I, y)`. It was the packed activations, decoded, times the decoded weights: the same sum rounded in other places,
+  so its fast results change in their last bits (by about 2 parts in 10 million). AVX2 and NEON kernels, the 8-bit matrix instruction
+  among them: one row of activations is 2.6 to 3 times as fast as it was, 64 rows 3.2 to 3.6 times (2048 x 2048, a desktop with AVX2
+  and an M6).
+
 ## 0.2.0
 
 - Q4_1 and Q5_1 in the fast mode's integer products. Their activations are packed as llama.cpp's CPU packs them,

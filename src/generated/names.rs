@@ -49,7 +49,7 @@ pub static GGML_TYPES: [GgmlType; 40] = [
     GgmlType { code: 41, name: "Q1_0", dtype: DTypeId::GgmlQ1_0, upstream: true },
     GgmlType { code: 42, name: "Q2_0", dtype: DTypeId::GgmlQ2_0, upstream: true },
     GgmlType { code: 142, name: "PQ2_0", dtype: DTypeId::GgmlPrismPq2_0, upstream: false },
-    GgmlType { code: 143, name: "PTQ1_0", dtype: DTypeId::GgmlPrismPtq1_0, upstream: false },
+    GgmlType { code: 143, name: "PTQ1_0", dtype: DTypeId::GgmlPrismPtq1_0, upstream: true },
     GgmlType { code: 144, name: "PQ1_0", dtype: DTypeId::GgmlPrismPq1_0, upstream: false },
     GgmlType { code: 145, name: "PQ2_0M", dtype: DTypeId::GgmlPrismPq2_0m, upstream: false },
 ];

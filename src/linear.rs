@@ -32,7 +32,7 @@ use crate::{packed, pool};
 ///   steps is fixed here (`packed`), so every CPU gives the same bits.
 ///
 /// On the CPU the fast mode has integer products for every format of [`packed::kernel_packing`], Q4_1 and Q5_1
-/// among them (Q8_1 packing); Q1_0 and Q2_0 multiply the packed activations, decoded, with the decoded weights
+/// among them (Q8_1 packing); Q1_0 multiplies the packed activations, decoded, with the decoded weights
 /// ([`FastCpu`]). This library has no GPU code: the mode is
 /// defined here for a runtime that has both (tenslib's GPU kernels follow these definitions where they can).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
