@@ -32,6 +32,7 @@
 //! | [`iquants`] | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS |
 //! | [`small`] | TQ1_0, TQ2_0 (ternary), MXFP4, NVFP4 (4-bit floats), Q1_0, Q2_0 |
 //! | [`prism`] | PQ2_0, PTQ1_0, PQ1_0, PQ2_0M (the PrismML fork's own) |
+//! | [`correct`] | rows written with each value corrected for the errors already made in its row (IQ4_NL, Q2_0), and Q2_0 with an importance matrix |
 //! | [`encode`] | the other direction, for 21 of the formats: float32 values to blocks, as the reference writes them |
 //!
 //! Each of those files has one function a format, `dequant_<format>(block, out)`: `block` is one block's bytes and
@@ -53,9 +54,11 @@
 // more here than the iterator style clippy prefers.
 #![allow(clippy::needless_range_loop)]
 
-// These two may hold `unsafe` code (AVX2 and NEON; see the crate docs, "Unsafe code").
+// These three may hold `unsafe` code (AVX2 and NEON; see the crate docs, "Unsafe code").
 #[allow(unsafe_code)]
 pub(crate) mod codes;
+#[allow(unsafe_code)]
+pub mod correct;
 pub mod encode;
 pub mod iquants;
 pub mod kquants;
@@ -273,7 +276,7 @@ pub fn quantize_into(dtype: DTypeId, values: &[f32], out: &mut Vec<u8>) -> Resul
 
 /// Whether [`quantize_weighted_into`] writes blocks of `dtype`.
 pub fn can_quantize_weighted(dtype: DTypeId) -> bool {
-    weighted_encoder(dtype).is_some()
+    dtype == DTypeId::GgmlQ2_0 || weighted_encoder(dtype).is_some()
 }
 
 /// A weighted encoder: a block's values, its columns' weights and its row's `sigma2` (read by the legacy formats only).
@@ -322,7 +325,8 @@ fn weighted_encoder(dtype: DTypeId) -> Option<(usize, usize, WeightedFn)> {
 /// `out`: `weights` holds one weight a column (`row_len` of them, the matrix's entry for the tensor), the same for
 /// every row. Each block is written as its format's quantiser with `quant_weights` writes it
 /// (`quantize_<type>(..., quant_weights)`, what llama-quantize writes with `--imatrix`): Q2_K to Q6_K, IQ4_XS, IQ4_NL,
-/// Q4_0, Q4_1, Q5_0, Q5_1 ([`encode`]). The legacy four weigh each value with its whole row's `sigma2`, so rows are
+/// Q4_0, Q4_1, Q5_0, Q5_1 ([`encode`]). Q2_0 has no such quantiser there (an importance matrix changes nothing); here its scales are searched for
+/// ([`correct`]). The legacy four weigh each value with its whole row's `sigma2`, so rows are
 /// the unit of work; rows are spread over the thread pool, which changes no byte.
 ///
 /// # Errors
@@ -337,6 +341,21 @@ pub fn quantize_weighted_into(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let unsupported = |detail: String| Error::Unsupported { detail };
+    if dtype == DTypeId::GgmlQ2_0 {
+        if row_len == 0
+            || !row_len.is_multiple_of(64)
+            || !values.len().is_multiple_of(row_len)
+            || weights.len() != row_len
+        {
+            return Err(unsupported(format!(
+                "{} values in rows of {row_len} with {} weights",
+                values.len(),
+                weights.len()
+            )));
+        }
+        correct::q2_0_weighted_into(values, weights, out);
+        return Ok(());
+    }
     let Some((elements, bytes, encode)) = weighted_encoder(dtype) else {
         return Err(unsupported(format!(
             "quantising to {} with an importance matrix is not implemented",

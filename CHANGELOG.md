@@ -1,5 +1,14 @@
 # Changes
 
+## 0.2.2
+
+- `quant::correct`: rows of IQ4_NL and Q2_0 written with each value corrected for the errors already made in its row, so that the errors cancel in the
+  products (the idea of GPTQ). What it needs to know of a matrix's inputs is a few numbers a column (`InputDirections`): each one's size, its own share of it, and
+  a few dozen directions in which the inputs move together. About 160 million values a second with 64 directions on a desktop of 2014 with 4 cores,
+  four times the rate of IQ4_NL's usual search. The same bytes on every CPU.
+- Q2_0 with an importance matrix (`quantize_weighted_into`): its scales, of both signs, are searched for with the matrix's weights. Without one it stays
+  the reference quantiser's, whose scale is the block's largest value. The weighted error is about a quarter of that one's.
+
 ## 0.2.1
 
 - Q2_0 in the fast mode's integer products (Q8_0 packing): for each half of a block of 64, `I = sum (q - 1)*a`, then

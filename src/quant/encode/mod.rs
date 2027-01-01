@@ -43,7 +43,7 @@
 //!
 //! IQ2_XXS, IQ2_XS and IQ1_S without an importance matrix: the reference has no quantiser for them without one. IQ1_M
 //! has one (`iquants::iq1_m`, weights x^2). [`can_quantize`](super::can_quantize) and
-//! [`can_quantize_weighted`](super::can_quantize_weighted) say which formats are.
+//! [`can_quantize_weighted`](super::can_quantize_weighted) say which formats are (Q2_0 with one is [`correct`](super::correct)'s).
 
 // UPSTREAM llama.cpp f6d944f6d5d3 ggml/src/ggml-quants.c quantize_row_<type>_ref: the encoders. pack_f16 is
 // GGML_FP32_TO_FP16. The build compared with is libggml-base for x86-64 without FMA instructions, which contracts no

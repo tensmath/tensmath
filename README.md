@@ -72,7 +72,7 @@ assert!((fast[0] - exact[0]).abs() < 0.5);
 | Module | What's in it |
 |---|---|
 | `dtype` | the list of formats (`DTypeId`), with their sizes and their names in GGUF and safetensors files. Turns any of them into f32 (`to_f32`, or `to_f32_into` for a slice you already have), and f32 into the ones it can write |
-| `quant` | the block formats read block by block, straight from their definitions, and written (`quant::encode`). `dtype::to_f32` and `linear` use faster AVX2 and NEON code |
+| `quant` | the block formats read block by block, straight from their definitions, and written (`quant::encode`). `quant::correct` writes IQ4_NL and Q2_0 so that their errors cancel in the products, given a few numbers about a matrix's inputs. `dtype::to_f32` and `linear` use faster AVX2 and NEON code |
 | `dot` | the dot product, a version for three rows at once, and attention's weighted sum |
 | `packing`, `packed` | the fast products: rounding to 8-bit blocks, and multiplying with them |
 | `linear` | whole matrix products, exact or fast (`Precision`), with the weights as they're stored (`StoredRows`), spread over your threads |

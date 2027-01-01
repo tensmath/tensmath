@@ -67,7 +67,7 @@
 //! `unsafe` block in them says why it is sound in a `// SAFETY:` comment, and the API they give is safe. A unit
 //! test keeps this list and the modules' permissions the same (only module paths are quoted in it).
 //!
-//! - `dot` `packed` `packing` `math` `quant::codes` `quant::simd`: AVX2 and NEON code
+//! - `dot` `packed` `packing` `math` `quant::codes` `quant::correct` `quant::simd`: AVX2 and NEON code
 //! - `pool`: lending disjoint parts of one buffer to the worker threads, and asking macOS for its kinds of core
 //!
 //! ## Comments
